@@ -45,6 +45,7 @@ export async function load() {
       "tunnel-send-layout",
       "tunnel-under-control",
       "tunnel-destinations",
+      "tunnel-singularity-destination",
     ]),
     Promise.all([
       SecureStore.getItemAsync("tunnel-links"),
@@ -103,6 +104,8 @@ export async function load() {
       links,
       parse("tunnel-destinations") ?? (links[0] ? [links[0].serverId] : []),
     ),
+    // Singularity is an account destination, kept apart from native desktop IDs.
+    toSingularity: parse("tunnel-singularity-destination") === true,
     history,
     seen,
     draft:

@@ -29,9 +29,18 @@ object LinkStore {
   }
   @Synchronized private fun registry(c: Context): JSONObject? {
     val encoded = prefs(c).getString("credentials", null) ?: return null
-    val data = Base64.decode(encoded, Base64.NO_WRAP)
-    val cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.DECRYPT_MODE, secret(), GCMParameterSpec(128, data.copyOfRange(0, 12)))
-    return JSONObject(String(cipher.doFinal(data.copyOfRange(12, data.size)), Charsets.UTF_8))
+    return try {
+      val data = Base64.decode(encoded, Base64.NO_WRAP)
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.DECRYPT_MODE, secret(), GCMParameterSpec(128, data.copyOfRange(0, 12)))
+      JSONObject(String(cipher.doFinal(data.copyOfRange(12, data.size)), Charsets.UTF_8))
+    } catch (e: Exception) {
+      // Only discard on proof the blob is unreadable here; transient Keystore errors keep it.
+      if (e !is javax.crypto.AEADBadTagException && e !is IllegalArgumentException && e !is IndexOutOfBoundsException && e !is org.json.JSONException) throw e
+      // Backup/device transfer restores these prefs but not the device-bound Keystore key.
+      // The pairing is unrecoverable, so drop it and every record that references it.
+      check(prefs(c).edit().remove("credentials").remove("destinations").remove("outgoing").remove("inbox").remove("review-destination").commit()) { "Could not reset pairing" }
+      null
+    }
   }
   @Synchronized fun configs(c: Context): JSONArray {
     val stored=registry(c) ?: return JSONArray()

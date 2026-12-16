@@ -93,6 +93,8 @@ import { compactQuanta, pairRows } from "./layout";
 import {
   DotField,
   FadeList,
+  MotionModal,
+  MotionPresence,
   FadeScroll,
   PhotoStack,
   PhotoViewer,
@@ -111,6 +113,7 @@ import {
   setShareSettings,
   setNativeDestinations,
   takeReviewDestination,
+  subscribeReviewShares,
   recognizePhotoText,
   type ShareSettings,
 } from "./connection";
@@ -223,6 +226,19 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
       ? "connecting"
       : "offline";
   const [busy, setBusy] = useState(false);
+  // The Singularity chip exists only while the panel holds a signed-in vault.
+  const [singularitySave, setSingularitySave] = useState<
+    ((text: string) => Promise<void>) | null
+  >(null);
+  const receiveSingularitySaver = useCallback(
+    (save: ((text: string) => Promise<void>) | null) =>
+      setSingularitySave(() => save),
+    [],
+  );
+  const [toSingularity, setToSingularity] = useState(boot.toSingularity);
+  const singularityOn = toSingularity && !!singularitySave;
+  const singularityBack = useRef<(() => boolean) | null>(null);
+  const [tabbarHeight, setTabbarHeight] = useState(90);
   const [toast, setToast] = useState("");
   const [autoCopy, setAutoCopy] = useState(boot.autoCopy);
   const [scan, setScan] = useState(false);
@@ -282,7 +298,7 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
   }, []);
   useEffect(() => {
     if (!toast) return;
-    const timeout = setTimeout(() => setToast(""), 5000);
+    const timeout = setTimeout(() => setToast(""), 1800);
     return () => clearTimeout(timeout);
   }, [toast]);
   useEffect(() => {
@@ -300,6 +316,25 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
       setToast("Could not save attachments."),
     );
   }, [attachments]);
+  useEffect(() => {
+    return subscribeReviewShares((q) => {
+      if (q.serverId && linksRef.current.some((peer) => peer.serverId === q.serverId)) {
+        destinationsRef.current = [q.serverId];
+        setDestinations([q.serverId]);
+        void saveLocal("tunnel-destinations", [q.serverId])
+          .then(() => setNativeDestinations([q.serverId!]))
+          .catch(() => setToast("Could not save destination."));
+      }
+      setAttachments((old) => {
+        const next = [...old, ...(q.attachments ?? [])];
+        try { validateAttachments(next); return next; }
+        catch (e) { setToast((e as Error).message); return old; }
+      });
+      if (q.text) setDraft((old: string) => old ? old + "\n" + q.text : q.text);
+      pageStack.current = ["send"];
+      setPage("send");
+    });
+  }, []);
   useEffect(() => {
     if (!hasShareIntent) return;
     const target = takeReviewDestination();
@@ -475,6 +510,14 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
       .then(() => setNativeDestinations(next))
       .catch(() => setToast("Could not save destinations."));
   };
+  const chooseSingularity = () => {
+    if (busy) return;
+    const next = !toSingularity;
+    setToSingularity(next);
+    void saveLocal("tunnel-singularity-destination", next).catch(() =>
+      setToast("Could not save destinations."),
+    );
+  };
   const send = async (retry?: Transfer, sharedText?: string) => {
     setSheen((n) => n + 1);
     if (sending.current) return;
@@ -487,9 +530,18 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
       createdAt: retry?.createdAt ?? Date.now(),
       attachments: files,
     };
+    // Composer sends only; Singularity's own swipe-to-Tunnel must not echo back.
+    const vault =
+      !retry && sharedText === undefined && singularityOn
+        ? singularitySave
+        : null;
     let batch: Transfer[];
     try {
       validateQuanta(q);
+      if (vault && files.length)
+        throw new Error(
+          "Singularity saves text only. Remove attachments or deselect Singularity.",
+        );
       if (retry) {
         const target =
           retry.serverId ??
@@ -500,7 +552,10 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
           );
         batch = [{ ...retry, serverId: target, status: "pending" }];
       } else
-        batch = recipientTransfers(q, links, destinations, Crypto.randomUUID);
+        batch =
+          vault && !destinationIds(links, destinations).length
+            ? []
+            : recipientTransfers(q, links, destinations, Crypto.randomUUID);
     } catch (e) {
       setToast((e as Error).message);
       return;
@@ -524,8 +579,9 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
       const animationDone = new Promise((resolve) =>
         setTimeout(resolve, reduced.current ? 0 : 760),
       );
-      const results = await Promise.allSettled(
-        batch.map(async (transfer) => {
+      const results = await Promise.allSettled([
+        ...(vault ? [vault(text.trim())] : []),
+        ...batch.map(async (transfer) => {
           try {
             const connection = clients.current.get(transfer.serverId!);
             if (!connection || connection.status !== "connected")
@@ -545,10 +601,14 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
             throw e;
           }
         }),
-      );
+      ]);
       await animationDone;
       const delivered = results.filter((x) => x.status === "fulfilled").length;
-      if (delivered === batch.length) {
+      const names = [
+        ...(vault ? ["Singularity"] : []),
+        ...batch.map((t) => t.peer),
+      ];
+      if (delivered === results.length) {
         if (!retry && sharedText === undefined) {
           setDraft((current: string) => (current === text ? "" : current));
           setAttachments((current) => (current === files ? [] : current));
@@ -564,13 +624,17 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
           }).start();
         }
         setPrompt(nextPrompt);
-        setToast("Received on " + batch.map((t) => t.peer).join(", ") + ".");
+        setToast("Received on " + names.join(", ") + ".");
         void Haptics.notificationAsync(
           Haptics.NotificationFeedbackType.Success,
         ).catch(() => {});
-      } else
+      } else if (vault && results[0].status === "rejected")
         setToast(
-          `${delivered} of ${batch.length} received. Draft kept; retry failed destinations in history.`,
+          `Singularity could not save: ${(results[0].reason as Error).message}. ${delivered} of ${results.length} received. Draft kept.`,
+        );
+      else
+        setToast(
+          `${delivered} of ${results.length} received. Draft kept; retry failed destinations in history.`,
         );
     } catch (e) {
       setToast((e as Error).message);
@@ -780,6 +844,7 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
         Keyboard.dismiss();
         return true;
       }
+      if (page === "singularity" && singularityBack.current?.()) return true;
       if (page === "settings" && settingsPage) {
         setSettingsPage("");
         return true;
@@ -942,7 +1007,8 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
     { borderColor: c.line, backgroundColor: c.inset },
   ];
   const ready =
-    (!!draft.trim() || !!attachments.length) && status === "connected";
+    ((!!draft.trim() || !!attachments.length) && status === "connected") ||
+    (singularityOn && !!draft.trim());
   const rail = (
     <SendRail
       c={{ ...c, paper: c.inset }}
@@ -1170,6 +1236,30 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
                     )}
                   </Pressable>
                 ))}
+                {singularitySave && (
+                  <Pressable
+                    disabled={busy}
+                    accessibilityRole="checkbox"
+                    accessibilityLabel="Singularity"
+                    accessibilityHint="Also saves text quanta to your Singularity account."
+                    accessibilityState={{ checked: toSingularity }}
+                    onPress={chooseSingularity}
+                    style={[
+                      s.chip,
+                      {
+                        borderColor: toSingularity ? c.primary : c.line,
+                        backgroundColor: c.deep,
+                      },
+                    ]}
+                  >
+                    <Sparkles
+                      size={14}
+                      color={toSingularity ? c.primary : c.muted}
+                    />
+                    <Text style={[s.actionText, body]}>Singularity</Text>
+                    {toSingularity && <Check size={14} color={c.primary} />}
+                  </Pressable>
+                )}
                 {iconButton(
                   <Plus size={20} color={c.primary} />,
                   "Link desktop",
@@ -1362,12 +1452,15 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
           }}
         >
           <SingularityPanel
+            backHandler={singularityBack}
+            active={page === "singularity"}
             accountOnly={page === "settings"}
             onSettings={() => {
               navigate("settings");
               setSettingsPage("account");
             }}
             onTunnel={(value) => void send(undefined, value)}
+            onSaver={receiveSingularitySaver}
           />
         </View>
         {page !== "send" &&
@@ -2016,6 +2109,7 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
           )}
       </KeyboardAvoidingView>
       <View
+        onLayout={(e) => setTabbarHeight(e.nativeEvent.layout.height)}
         style={[
           s.tabbar,
           {
@@ -2088,11 +2182,7 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
         onClose={() => setPhotos([])}
         onMessage={setToast}
       />
-      <Modal
-        visible={!!expanded}
-        transparent
-        onRequestClose={() => setExpanded(null)}
-      >
+      <MotionModal visible={!!expanded} onClose={() => setExpanded(null)}>
         <Pressable onPress={() => setExpanded(null)} style={s.scrim}>
           <Pressable
             onPress={(e) => e.stopPropagation()}
@@ -2112,7 +2202,7 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
             {textButton("Copy", () => expanded && void copyTransfer(expanded))}
           </Pressable>
         </Pressable>
-      </Modal>
+      </MotionModal>
       <Animated.View
         pointerEvents="none"
         style={[
@@ -2141,47 +2231,59 @@ export default function TunnelApp({ boot }: { boot: BootState }) {
           }}
         />
       </Animated.View>
-      {!!toast && (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLiveRegion="polite"
-          accessibilityLabel={toast}
-          onPress={() => {
-            if (toast.startsWith("Quanta received")) navigate("history");
-            setToast("");
-          }}
-          style={[
-            s.toast,
-            {
-              backgroundColor: c.tint,
-              borderColor: c.line,
-              bottom: keyboardHeight
-                ? Math.max(
-                    12,
-                    keyboardHeight -
-                      (Dimensions.get("screen").height - viewport.height) +
-                      12,
-                  )
-                : 78,
-            },
-          ]}
-        >
-          <Text
-            style={{
-              color: c.tintInk,
-              flex: 1,
-              fontFamily: "DMSans_500Medium",
+      <MotionPresence
+        visible={!!toast}
+        style={{
+          position: "absolute",
+          left: 16,
+          right: 16,
+          bottom: keyboardHeight
+            ? Math.max(
+                tabbarHeight + 12,
+                keyboardHeight -
+                  (Dimensions.get("screen").height - viewport.height) +
+                  12,
+              )
+            : tabbarHeight + 12,
+        }}
+      >
+        {!!toast && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLiveRegion="polite"
+            accessibilityLabel={toast}
+            onPress={() => {
+              if (toast.startsWith("Quanta received")) navigate("history");
+              setToast("");
             }}
+            style={[
+              s.toast,
+              {
+                position: "relative",
+                left: 0,
+                right: 0,
+                backgroundColor: c.tint,
+                borderColor: c.line,
+              },
+            ]}
           >
-            {toast}
-          </Text>
-          {iconButton(
-            <X size={16} color={c.tintInk} />,
-            "Dismiss message",
-            () => setToast(""),
-          )}
-        </Pressable>
-      )}
+            <Text
+              style={{
+                color: c.tintInk,
+                flex: 1,
+                fontFamily: "DMSans_500Medium",
+              }}
+            >
+              {toast}
+            </Text>
+            {iconButton(
+              <X size={16} color={c.tintInk} />,
+              "Dismiss message",
+              () => setToast(""),
+            )}
+          </Pressable>
+        )}
+      </MotionPresence>
     </SafeAreaView>
   );
 }

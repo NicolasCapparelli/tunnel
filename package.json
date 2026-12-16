@@ -9,16 +9,14 @@
   ],
   "scripts": {
     "dev": "npm run dev -w @tunnel/desktop",
-    "desktop": "node tools/desktop.mjs dev",
+    "desktop": "node tools/platform-command.mjs desktop",
     "mobile": "npm run start -w @tunnel/mobile",
-    "android": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/android.ps1",
-    "build": "npm run build:desktop",
+    "android": "node tools/platform-command.mjs android",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "vitest run",
     "test:ui": "playwright test",
     "build:desktop": "node tools/desktop.mjs build",
     "build:web": "npm run build -w @tunnel/desktop",
-    "build:android": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/android.ps1 build",
     "build:android:apk": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/android.ps1 apk",
     "build:android:bundle": "npm run bundle:android -w @tunnel/mobile",
     "test:rust": "node tools/desktop.mjs test"

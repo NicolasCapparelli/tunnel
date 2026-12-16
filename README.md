@@ -58,13 +58,13 @@ npm run desktop                  # Native Tauri app with hot reload
 For a standalone Windows executable:
 
 ```powershell
-npm run build                    # Tauri release with embedded frontend; no installer
+npm run desktop                  # Build, application menu, open, exit
 .\target\release\tunnel-desktop.exe
 ```
 
 Use the npm build command: a release guard rejects direct Cargo builds without Tauri's embedded-asset configuration. If rebuilding fails because the executable is in use, choose **Quit** from the tray; closing the window only hides it.
 
-In the uncommitted macOS workflow, `npm ci`, `npm run desktop`, and `npm run build` use a cross-platform dispatcher and produce `./target/release/tunnel-desktop`. These root commands are still Windows-specific in the published code; the Mac workflow requires the local dispatcher changes and has not been compiled or exercised on a Mac.
+In the uncommitted macOS workflow, `npm ci`, `npm run desktop`, and `npm run build:desktop` use a cross-platform dispatcher and produce `./target/release/tunnel-desktop`. These root commands are still Windows-specific in the published code; the Mac workflow requires the local dispatcher changes and has not been compiled or exercised on a Mac.
 
 ### Install and start Android
 
@@ -81,7 +81,7 @@ npm run android                  # Build/install development app and start Metro
 npm run mobile                   # Metro alone for an installed development build
 
 # Alternative: build/install with embedded JavaScript, runnable without Metro
-npm run build:android
+npm run android
 ```
 
 Choose the development or standalone workflow as appropriate; both native run commands install to a device/emulator. The standalone Android build uses development signing, not a distribution signing setup. Rebuild it to include subsequent JavaScript changes. See [setup and troubleshooting](continuity/developer/setup.md) for details.

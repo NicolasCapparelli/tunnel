@@ -129,3 +129,65 @@ export async function openSingularity(options: {
   });
   return { db, account, dispose: () => db.close() };
 }
+
+export type SingularityTarget = { kind: "raw" | "entry" | "space"; id: string };
+
+/** Read the current record inside the write so edits cannot resurrect deleted items. */
+export async function editSingularity(
+  db: EntanglementDb,
+  target: SingularityTarget,
+  text: string,
+) {
+  const value = text.trim();
+  if (!value) throw new Error("Enter some text first.");
+  await db.write(async (tx) => {
+    const now = Date.now();
+    if (target.kind === "raw") {
+      if (!(await tx.get(rawQuanta, target.id)))
+        throw new Error("This quantum was deleted.");
+      await tx.patch(rawQuanta, target.id, { text: value });
+    } else if (target.kind === "space") {
+      if (!(await tx.get(singularitySpaces, target.id)))
+        throw new Error("This space was deleted.");
+      await tx.patch(singularitySpaces, target.id, {
+        name: value,
+        updatedAt: now,
+      });
+    } else {
+      const entry = await tx.get(singularityEntries, target.id);
+      if (!entry) throw new Error("This entry was deleted.");
+      await tx.patch(singularityEntries, target.id, {
+        ...singularityEntryContent(value),
+        updatedAt: now,
+      });
+      if (await tx.get(singularitySpaces, entry.spaceId))
+        await tx.patch(singularitySpaces, entry.spaceId, { updatedAt: now });
+    }
+  });
+}
+
+/** Space deletion and its entries are one local transaction and sync coupling group. */
+export async function deleteSingularity(
+  db: EntanglementDb,
+  target: SingularityTarget,
+) {
+  await db.write(async (tx) => {
+    if (target.kind === "raw") await tx.delete(rawQuanta, target.id);
+    else if (target.kind === "entry") {
+      const entry = await tx.get(singularityEntries, target.id);
+      await tx.delete(singularityEntries, target.id);
+      if (entry && (await tx.get(singularitySpaces, entry.spaceId)))
+        await tx.patch(singularitySpaces, entry.spaceId, {
+          updatedAt: Date.now(),
+        });
+    } else {
+      const children = await tx
+        .query(singularityEntries)
+        .where("spaceId", { isEqualTo: target.id })
+        .get();
+      for (const entry of children)
+        await tx.delete(singularityEntries, entry.id);
+      await tx.delete(singularitySpaces, target.id);
+    }
+  });
+}

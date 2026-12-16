@@ -1,0 +1,40 @@
+{
+  "name": "Tunnel",
+  "android": {
+    "id": "app.tunnel.mobile",
+    "apk": "apps/mobile/android/app/build/outputs/apk/release/app-release.apk",
+    "build": [
+      {
+        "command": [
+          "powershell.exe",
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          "tools/android.ps1",
+          "apk"
+        ],
+        "cwd": "."
+      }
+    ],
+    "hosts": [
+      "win32"
+    ]
+  },
+  "desktop": {
+    "target": "target",
+    "binary": "tunnel-desktop",
+    "id": "app.tunnel.desktop",
+    "build": [
+      {
+        "command": [
+          "node",
+          "tools/desktop.mjs",
+          "build"
+        ],
+        "cwd": "."
+      }
+    ]
+  }
+}

@@ -30,6 +30,7 @@ type NativeModule = {
   send(raw: string): Promise<void>;
   snapshot(): string;
   takeReviewDestination(): string | null;
+  takeReviewShares(): string;
   shareSettings(): string;
   setShareSettings(raw: string): Promise<void>;
   releaseFiles(uris: string[]): Promise<void>;
@@ -56,6 +57,19 @@ export async function setNativeDestinations(ids: string[]) {
 }
 export function takeReviewDestination() {
   return native?.takeReviewDestination() ?? null;
+}
+export function subscribeReviewShares(receive: (q: Quanta & { serverId?: string }) => void) {
+  if (!native) return () => {};
+  const refresh = () => {
+    const shares = JSON.parse(native.takeReviewShares()) as (Quanta & { serverId?: string })[];
+    shares.forEach(receive);
+  };
+  const listener = native.addListener("onReviewShare", refresh);
+  const state = AppState.addEventListener("change", (value) => {
+    if (value === "active") refresh();
+  });
+  refresh();
+  return () => { listener.remove(); state.remove(); };
 }
 export interface Connection {
   readonly status: ConnectionStatus;

@@ -16,7 +16,17 @@ class TunnelLinkModule : Module() {
 
   override fun definition() = ModuleDefinition {
     Name("TunnelLink")
-    Events("onState")
+    Events("onState", "onReviewShare")
+    OnNewIntent { intent ->
+      if (intent.getBooleanExtra(ShareActivity.REVIEW_SHARE, false)) {
+        sendEvent("onReviewShare", emptyMap<String, String>())
+      }
+    }
+    Function("takeReviewShares") {
+      val items = org.json.JSONArray()
+      while (true) { val raw = ShareActivity.reviews.poll() ?: break; items.put(JSONObject(raw)) }
+      items.toString()
+    }
     AsyncFunction("recognizeText") { uri: String, rawCrop: String, promise: Promise ->
       var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
       var bitmap: android.graphics.Bitmap? = null

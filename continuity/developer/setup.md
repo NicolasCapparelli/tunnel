@@ -1,5 +1,15 @@
 # Setup
 
+## Standard app commands (2026-11-01)
+
+Verification: The shared launcher checks pass (11 cases). Native compilation and device launches were not rerun.
+
+Use `npm run android`, `npm run ios`, or `npm run desktop` where listed in package.json. Each command builds current local source, installs/registers the result, opens it, and exits. Mobile builds embed their frontend and need no Metro service. Android selects one physical USB device and preserves app data. iOS requires macOS, Xcode, configured signing and a trusted USB iPhone. `IOS_DEVICE_ID` selects among multiple iPhones.
+
+Desktop uses the host's native build. It registers a Windows Start menu shortcut, a macOS application wrapper, or a Linux application-menu entry. Shortcuts preserve the app's runtime environment and refer to this checkout's binary. Keep the checkout in place. Only this checkout's prior desktop executable is stopped before rebuilding. Build-only commands, tests, development servers and service commands have separate purposes.
+
+Launch orchestration tests cover build failure, installation order, launch failure, USB selection, desktop registration and detached process lifetime. Actual device launches, macOS/Linux builds and iOS compilation were not verified in this Windows session.
+
 ## Prerequisites
 
 Run commands in the repository root, currently `C:/Users/cappa/Desktop/Projects/tunnel`. Use Node 24 LTS and npm. Windows native builds require Rust's MSVC toolchain, Visual Studio C++ build tools and WebView2. This local checkout carries an ignored portable Rust toolchain under `.tools/`; other checkouts need their own Rust installation.
@@ -11,12 +21,12 @@ Android 9/API 28 or later is required by the native ChaCha20-Poly1305 provider. 
 ```powershell
 cd C:\Users\cappa\Desktop\Projects\tunnel
 npm ci
-npm run desktop                       # Tauri dev + Vite, hot reload
-npm run build                         # Standalone native desktop release, no installer
+npm run desktop                       # Native release, application menu, open, exit
+npm run build:desktop                 # Native executable only, no install or launch
 .\target\release\tunnel-desktop.exe
-npm run android                       # Debug native build + install + Metro hot reload
+npm run android                       # Standalone release, USB install, open, exit
 npm run build:android:apk             # Build standalone ARM64 APK without install or launch
-npm run build:android                 # Bundled standalone build + install; runs without Metro
+npm run android                       # Standalone build, install, open, exit
 npm run mobile                        # Metro alone after the development app is installed
 ```
 
@@ -49,7 +59,7 @@ Rebuild both devices for the chunked attachment protocol. The current native And
 
 Pair each desktop independently by QR from Android Linked devices; adding a peer retains existing keys. Select destinations above the phone composer. All selected recipients must confirm for an unchanged draft to clear; retry failed recipients in history. Instant shares queue per selected desktop; Direct Share chooses a specific desktop. Every desktop must be reachable on the same private IPv4 LAN; IP-address discovery is not implemented.
 
-Root desktop commands now use [Node dispatch](../../tools/desktop.mjs), retaining the [Windows helper](../../tools/desktop.ps1). On a Mac with Node/npm, Rust and Xcode command-line tools ([official prerequisites](https://v2.tauri.app/start/prerequisites/)), run `npm ci`, `npm run build`, then `./target/release/tunnel-desktop` from the repository root. `npm run desktop` is the hot-reload path. Windows executable path and Android CLI commands remain unchanged. No distribution bundle is built. Mac compilation, LAN permissions and tray/notification behavior need Mac-side verification.
+Root desktop commands now use [Node dispatch](../../tools/desktop.mjs), retaining the [Windows helper](../../tools/desktop.ps1). On a Mac with Node/npm, Rust and Xcode command-line tools ([official prerequisites](https://v2.tauri.app/start/prerequisites/)), run `npm ci`, then `npm run desktop` from the repository root. `npm run desktop` builds, registers and opens the standalone app. Windows executable path and Android CLI commands remain unchanged. No distribution bundle is built. Mac compilation, LAN permissions and tray/notification behavior need Mac-side verification.
 
 ## Singularity setup guide
 
@@ -134,7 +144,7 @@ Desktop OAuth and sync HTTP use native HTTPS. Sync has a separate allowlist for 
 
 1. The local `apps/desktop/.env` is already configured for this account. For a new checkout, copy `apps/desktop/.env.example` to `apps/desktop/.env`.
 2. Set `EXPO_PUBLIC_SINGULARITY_ENDPOINT` to the full Worker URL without a trailing slash.
-3. Run `npm run desktop` for development, or `npm run build` for the standalone executable. Restart/rebuild after changing the endpoint.
+3. Run `npm run desktop` for the standalone app, or `npm run build:desktop` for an artifact-only build. Restart/rebuild after changing the endpoint.
 4. Open **Singularity → Sign in with Cloudflare** and complete login in the browser. Click Allow once, then accept any browser prompt to open Tunnel. The browser returns using `tunnel://singularity-auth`. The standalone app registers this scheme at startup; reopen the rebuilt executable after moving or replacing it.
 
 ### 5. Configure Android
@@ -143,7 +153,7 @@ The mobile entry point installs the missing random-values API using Expo Crypto 
 
 1. The local `apps/mobile/.env` is already configured for this account. For a new checkout, copy `apps/mobile/.env.example` to `apps/mobile/.env`.
 2. Set `EXPO_PUBLIC_SINGULARITY_ENDPOINT` to the same Worker URL.
-3. Rebuild/install using `npm run android` or `npm run build:android`. These commands update native configuration, including Expo SQLite. Expo Go cannot run this feature.
+3. Rebuild/install using `npm run android`. These commands update native configuration, including Expo SQLite. Expo Go cannot run this feature.
 4. Open **Singularity → Sign in with Cloudflare** and use the same identity as Windows.
 
 ### 6. Verify the deployment

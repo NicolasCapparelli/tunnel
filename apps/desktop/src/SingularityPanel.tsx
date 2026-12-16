@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowUp,
@@ -23,6 +23,9 @@ import {
 } from "@tunnel/shared/singularity-auth";
 import {
   openSingularity,
+  editSingularity,
+  deleteSingularity,
+  type SingularityTarget,
   singularityEntryContent,
   singularityEntryText,
   rawQuanta,
@@ -34,6 +37,7 @@ import {
 } from "@tunnel/shared/singularity";
 import { singularityNativeFetch } from "./singularity-http";
 import { bridge, native } from "./bridge";
+import { MotionLayer } from "./Motion";
 import { quantaSlot } from "./layout";
 const endpoint =
   (import.meta.env.EXPO_PUBLIC_SINGULARITY_ENDPOINT as string | undefined)
@@ -60,9 +64,12 @@ function randomBytes(length: number) {
 export default function SingularityPanel({
   view = "quanta",
   onOpenAccount,
+  onSaver,
 }: {
   view?: "quanta" | "account" | "hidden";
   onOpenAccount: () => void;
+  /** Receives a raw-quanta saver while signed in, and null otherwise. */
+  onSaver?: (save: ((text: string) => Promise<void>) | null) => void;
 }) {
   const [record, setRecord] = useState<OAuthRecord | null>(null);
   const [runtime, setRuntime] = useState<Awaited<
@@ -82,12 +89,81 @@ export default function SingularityPanel({
     body: string;
   } | null>(null);
   const [menu, setMenu] = useState<{
-    q: RawQuanta;
+    q?: RawQuanta;
+    target: SingularityTarget;
+    value: string;
     left: number;
     top: number;
     up: boolean;
   } | null>(null);
+  const [choosingSpace, setChoosingSpace] = useState(false);
+  const actionsButton = (
+    target: SingularityTarget,
+    value: string,
+    q?: RawQuanta,
+  ) => (
+    <button
+      className="icon-button"
+      aria-label={
+        target.kind === "space" ? `Actions for ${value}` : "Quanta actions"
+      }
+      aria-haspopup="menu"
+      aria-expanded={menu?.target.id === target.id}
+      onClick={(e) => {
+        const r = e.currentTarget.getBoundingClientRect();
+        setChoosingSpace(false);
+        setMenu({
+          target,
+          value,
+          q,
+          left: Math.max(8, Math.min(r.right - 240, window.innerWidth - 248)),
+          top: r.top > 260 ? r.top - 8 : r.bottom + 8,
+          up: r.top > 260,
+        });
+      }}
+    >
+      <MoreHorizontal size={18} />
+    </button>
+  );
   const [entryBody, setEntryBody] = useState("");
+  const [editing, setEditing] = useState<SingularityTarget | null>(null);
+  const [editText, setEditText] = useState("");
+  const [deleting, setDeleting] = useState<SingularityTarget | null>(null);
+  const beginEdit = (target: SingularityTarget, value: string) => {
+    setEditing(target);
+    setEditText(value);
+  };
+  async function saveEdit() {
+    if (!runtime || !editing || busy) return;
+    setBusy(true);
+    try {
+      await editSingularity(runtime.db, editing, editText);
+      setEditing(null);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function remove() {
+    if (!runtime || !deleting || busy) return;
+    setBusy(true);
+    try {
+      await deleteSingularity(runtime.db, deleting);
+      setDeleting(null);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const composer = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const field = composer.current;
+    if (!field) return;
+    field.style.height = "52px";
+    field.style.height = `${Math.min(100, field.scrollHeight)}px`;
+  }, [text, entryBody, section, selectedSpace]);
   const [busy, setBusy] = useState(false);
   const [syncLabel, setSyncLabel] = useState("Connecting…");
   const [error, setError] = useState("");
@@ -256,9 +332,27 @@ export default function SingularityPanel({
       setBusy(false);
     }
   }
+  useEffect(() => {
+    if (!onSaver) return;
+    onSaver(
+      runtime
+        ? async (value) => {
+            await runtime.db.write((tx) =>
+              tx.put(rawQuanta, {
+                id: crypto.randomUUID(),
+                text: value,
+                createdAt: Date.now(),
+                sourceDevice: "desktop",
+              }),
+            );
+          }
+        : null,
+    );
+    return () => onSaver(null);
+  }, [runtime, onSaver]);
   async function addRaw() {
     const value = text.trim();
-    if (!runtime || !value) return;
+    if (!runtime || !value || busy) return;
     setBusy(true);
     try {
       await runtime.db.write((tx) =>
@@ -322,9 +416,12 @@ export default function SingularityPanel({
     }
   }
   useEffect(() => {
-    if (!menu && !expanded && !newSpace) return;
+    if (!menu && !expanded && !newSpace && !editing && !deleting) return;
     const close = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (busy) return;
+        setEditing(null);
+        setDeleting(null);
         setMenu(null);
         setExpanded(null);
         setNewSpace(false);
@@ -332,7 +429,7 @@ export default function SingularityPanel({
     };
     window.addEventListener("keydown", close);
     return () => window.removeEventListener("keydown", close);
-  }, [menu, expanded, newSpace]);
+  }, [menu, expanded, newSpace, editing, deleting, busy]);
   async function move(q: RawQuanta, spaceId: string) {
     if (!runtime) return;
     const now = Date.now();
@@ -398,45 +495,43 @@ export default function SingularityPanel({
           <>
             {!!record?.accountId && (
               <div className="singularity-fixed">
-            <div className="singularity-tools">
-              <div className="segmented">
-                <button
-                  className={section === "raw" ? "selected" : ""}
-                  onClick={() => {
-                    setSection("raw");
-                    setMenu(null);
-                  }}
-                >
-                  Quanta
-                </button>
-                <button
-                  className={section === "structured" ? "selected" : ""}
-                  onClick={() => {
-                    setSection("structured");
-                    setSelectedSpace("");
-                    setMenu(null);
-                  }}
-                >
-                  Spaces
-                </button>
-              </div>
-              <label className="search-field">
-                <Search size={17} />
-                <input
-                  aria-label="Search Singularity"
-                  placeholder={
-                    section === "raw"
-                      ? "Search quanta…"
-                      : "Search spaces…"
-                  }
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                />
-              </label>
-            </div>
-            <small className="sync-status">
-              {runtime ? syncLabel : "Opening local vault…"}
-            </small>
+                <div className="singularity-tools">
+                  <div className="segmented">
+                    <button
+                      className={section === "raw" ? "selected" : ""}
+                      onClick={() => {
+                        setSection("raw");
+                        setMenu(null);
+                      }}
+                    >
+                      Quanta
+                    </button>
+                    <button
+                      className={section === "structured" ? "selected" : ""}
+                      onClick={() => {
+                        setSection("structured");
+                        setSelectedSpace("");
+                        setMenu(null);
+                      }}
+                    >
+                      Spaces
+                    </button>
+                  </div>
+                  <label className="search-field">
+                    <Search size={17} />
+                    <input
+                      aria-label="Search Singularity"
+                      placeholder={
+                        section === "raw" ? "Search quanta…" : "Search spaces…"
+                      }
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                    />
+                  </label>
+                </div>
+                <small className="sync-status">
+                  {runtime ? syncLabel : "Opening local vault…"}
+                </small>
               </div>
             )}
             <div className="singularity-scroll">
@@ -456,57 +551,46 @@ export default function SingularityPanel({
                   {section === "raw" ? (
                     <div className="singularity-grid quanta-grid">
                       {visibleRaw.map((q) => (
-                        <article
-                          className={"singularity-quanta " + quantaSlot(q.text)}
-                          key={q.id}
-                        >
-                          <p>{q.text}</p>
-                          <footer>
-                            <small>
-                              {q.sourceDevice ?? "Device"} ·{" "}
-                              {new Date(q.createdAt).toLocaleString()}
-                            </small>
-                            <div className="quanta-icon-actions">
-                              <button
-                                className="icon-button"
-                                aria-label="Copy quanta"
-                                onClick={() => copy(q.text)}
-                              >
-                                <Copy size={17} />
-                              </button>
-                              <button
-                                className="icon-button"
-                                aria-label="Expand quanta"
-                                onClick={() => setExpanded({ body: q.text })}
-                              >
-                                <Maximize2 size={17} />
-                              </button>
-                              <button
-                                className="icon-button"
-                                aria-label="Move quanta to a space"
-                                aria-expanded={menu?.q.id === q.id}
-                                onClick={(e) => {
-                                  const r =
-                                    e.currentTarget.getBoundingClientRect();
-                                  setMenu({
+                        <div key={q.id} className={quantaSlot(q.text)}>
+                          <div className="card-fill">
+                            <article
+                              className={
+                                "singularity-quanta " + quantaSlot(q.text)
+                              }
+                            >
+                              <p>{q.text}</p>
+                              <footer>
+                                <small>
+                                  {q.sourceDevice ?? "Device"} ·{" "}
+                                  {new Date(q.createdAt).toLocaleString()}
+                                </small>
+                                <div className="quanta-icon-actions">
+                                  <button
+                                    className="icon-button"
+                                    aria-label="Copy quanta"
+                                    onClick={() => copy(q.text)}
+                                  >
+                                    <Copy size={17} />
+                                  </button>
+                                  <button
+                                    className="icon-button"
+                                    aria-label="Expand quanta"
+                                    onClick={() =>
+                                      setExpanded({ body: q.text })
+                                    }
+                                  >
+                                    <Maximize2 size={17} />
+                                  </button>
+                                  {actionsButton(
+                                    { kind: "raw", id: q.id },
+                                    q.text,
                                     q,
-                                    left: Math.max(
-                                      8,
-                                      Math.min(
-                                        r.right - 240,
-                                        window.innerWidth - 248,
-                                      ),
-                                    ),
-                                    top: r.top > 260 ? r.top - 8 : r.bottom + 8,
-                                    up: r.top > 260,
-                                  });
-                                }}
-                              >
-                                <MoreHorizontal size={18} />
-                              </button>
-                            </div>
-                          </footer>
-                        </article>
+                                  )}
+                                </div>
+                              </footer>
+                            </article>
+                          </div>
+                        </div>
                       ))}
                       {!visibleRaw.length && (
                         <p className="panel-empty">
@@ -523,43 +607,53 @@ export default function SingularityPanel({
                       </h2>
                       <div className="singularity-grid quanta-grid">
                         {visibleEntries.map((entry) => (
-                          <article
-                            className={
-                              "singularity-quanta " +
-                              quantaSlot(singularityEntryText(entry))
-                            }
+                          <div
                             key={entry.id}
+                            className={quantaSlot(singularityEntryText(entry))}
                           >
-                            <p>{singularityEntryText(entry)}</p>
-                            <footer>
-                              <small>
-                                {new Date(entry.updatedAt).toLocaleString()}
-                              </small>
-                              <div className="quanta-icon-actions">
-                                <button
-                                  className="icon-button"
-                                  aria-label="Copy entry"
-                                  onClick={() =>
-                                    copy(singularityEntryText(entry))
-                                  }
-                                >
-                                  <Copy size={17} />
-                                </button>
-                                <button
-                                  className="icon-button"
-                                  aria-label="Expand entry"
-                                  onClick={() =>
-                                    setExpanded({
-                                      title: "Quanta",
-                                      body: singularityEntryText(entry),
-                                    })
-                                  }
-                                >
-                                  <Maximize2 size={17} />
-                                </button>
-                              </div>
-                            </footer>
-                          </article>
+                            <div className="card-fill">
+                              <article
+                                className={
+                                  "singularity-quanta " +
+                                  quantaSlot(singularityEntryText(entry))
+                                }
+                              >
+                                <p>{singularityEntryText(entry)}</p>
+                                <footer>
+                                  <small>
+                                    {new Date(entry.updatedAt).toLocaleString()}
+                                  </small>
+                                  <div className="quanta-icon-actions">
+                                    <button
+                                      className="icon-button"
+                                      aria-label="Copy entry"
+                                      onClick={() =>
+                                        copy(singularityEntryText(entry))
+                                      }
+                                    >
+                                      <Copy size={17} />
+                                    </button>
+                                    <button
+                                      className="icon-button"
+                                      aria-label="Expand entry"
+                                      onClick={() =>
+                                        setExpanded({
+                                          title: "Quanta",
+                                          body: singularityEntryText(entry),
+                                        })
+                                      }
+                                    >
+                                      <Maximize2 size={17} />
+                                    </button>
+                                    {actionsButton(
+                                      { kind: "entry", id: entry.id },
+                                      singularityEntryText(entry),
+                                    )}
+                                  </div>
+                                </footer>
+                              </article>
+                            </div>
+                          </div>
                         ))}
                         {!visibleEntries.length && (
                           <p className="panel-empty">
@@ -577,20 +671,32 @@ export default function SingularityPanel({
                           s.name.toLowerCase().includes(search.toLowerCase()),
                         )
                         .map((s) => (
-                          <button
-                            className="space-card"
-                            key={s.id}
-                            onClick={() => {
-                              setSelectedSpace(s.id);
-                              setSearch("");
-                            }}
-                          >
-                            <strong>{s.name}</strong>
-                            <small>
-                              {entries.filter((e) => e.spaceId === s.id).length}{" "}
-                              entries
-                            </small>
-                          </button>
+                          <div className="card-fill" key={s.id}>
+                            <div className="space-tile">
+                              <button
+                                className="space-card"
+                                onClick={() => {
+                                  setSelectedSpace(s.id);
+                                  setSearch("");
+                                }}
+                              >
+                                <strong>{s.name}</strong>
+                                <small>
+                                  {
+                                    entries.filter((e) => e.spaceId === s.id)
+                                      .length
+                                  }{" "}
+                                  entries
+                                </small>
+                              </button>
+                              <div className="quanta-icon-actions">
+                                {actionsButton(
+                                  { kind: "space", id: s.id },
+                                  s.name,
+                                )}
+                              </div>
+                            </div>
+                          </div>
                         ))}
                       {!spaces.length && (
                         <p className="panel-empty">
@@ -610,7 +716,24 @@ export default function SingularityPanel({
                   void (section === "raw" ? addRaw() : addEntry());
                 }}
               >
-                <input
+                <textarea
+                  ref={composer}
+                  rows={1}
+                  onKeyDown={(e) => {
+                    if (
+                      e.ctrlKey &&
+                      e.key === "Enter" &&
+                      !e.nativeEvent.isComposing
+                    ) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      void (section === "raw" ? addRaw() : addEntry());
+                    }
+                  }}
+                  onInput={(e) => {
+                    e.currentTarget.style.height = "52px";
+                    e.currentTarget.style.height = `${Math.min(100, e.currentTarget.scrollHeight)}px`;
+                  }}
                   aria-label="New quanta"
                   placeholder={
                     section === "raw"
@@ -663,7 +786,7 @@ export default function SingularityPanel({
             <div
               className="move-menu"
               role="menu"
-              aria-label="Move to a space"
+              aria-label="Item actions"
               style={{
                 left: menu.left,
                 top: menu.top,
@@ -671,17 +794,57 @@ export default function SingularityPanel({
               }}
               onClick={(e) => e.stopPropagation()}
             >
-              <strong>Move to space</strong>
-              {spaces.map((s) => (
-                <button
-                  role="menuitem"
-                  key={s.id}
-                  onClick={() => void move(menu.q, s.id)}
-                >
-                  {s.name}
-                </button>
-              ))}
-              {!spaces.length && <p>Create a space first.</p>}
+              {choosingSpace && menu.q ? (
+                <>
+                  <button
+                    role="menuitem"
+                    onClick={() => setChoosingSpace(false)}
+                  >
+                    Back
+                  </button>
+                  <strong>Move to space</strong>
+                  {spaces.map((s) => (
+                    <button
+                      role="menuitem"
+                      key={s.id}
+                      onClick={() => void move(menu.q!, s.id)}
+                    >
+                      {s.name}
+                    </button>
+                  ))}
+                  {!spaces.length && <p>Create a space first.</p>}
+                </>
+              ) : (
+                <>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      beginEdit(menu.target, menu.value);
+                      setMenu(null);
+                    }}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    role="menuitem"
+                    style={{ color: "var(--aurora-colors-error)" }}
+                    onClick={() => {
+                      setDeleting(menu.target);
+                      setMenu(null);
+                    }}
+                  >
+                    Delete
+                  </button>
+                  {menu.q && (
+                    <button
+                      role="menuitem"
+                      onClick={() => setChoosingSpace(true)}
+                    >
+                      Move to space
+                    </button>
+                  )}
+                </>
+              )}
             </div>
           </div>,
           document.body,
@@ -727,35 +890,100 @@ export default function SingularityPanel({
           </form>
         </div>
       )}
-      {view === "quanta" && expanded && (
-        <div className="modal-scrim" onClick={() => setExpanded(null)}>
-          <section
-            className="quanta-dialog"
+      <MotionLayer visible={view === "quanta" && !!expanded}>
+        {expanded && (
+          <div className="modal-scrim" onClick={() => setExpanded(null)}>
+            <section
+              className="quanta-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Full quanta"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <header>
+                <h2>{expanded.title ?? "Quanta"}</h2>
+                <button
+                  autoFocus
+                  className="icon-button"
+                  aria-label="Close"
+                  onClick={() => setExpanded(null)}
+                >
+                  <X />
+                </button>
+              </header>
+              <p className="full-quanta-text">{expanded.body}</p>
+              <button
+                className="icon-button"
+                aria-label="Copy quanta"
+                onClick={() => copy(expanded.body)}
+              >
+                <Copy />
+              </button>
+            </section>
+          </div>
+        )}
+      </MotionLayer>
+      {(editing || deleting) && view === "quanta" && (
+        <div
+          className="modal-scrim"
+          onClick={() => {
+            if (!busy) {
+              setEditing(null);
+              setDeleting(null);
+            }
+          }}
+        >
+          <form
+            className="confirm-dialog"
             role="dialog"
             aria-modal="true"
-            aria-label="Full quanta"
+            aria-label={editing ? "Edit" : "Confirm deletion"}
             onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void (editing ? saveEdit() : remove());
+            }}
           >
-            <header>
-              <h2>{expanded.title ?? "Quanta"}</h2>
-              <button
+            <h2>
+              {editing ? "Edit" : "Delete"}{" "}
+              {(editing ?? deleting)?.kind === "space" ? "space" : "quanta"}
+              {deleting ? "?" : ""}
+            </h2>
+            {editing ? (
+              <textarea
                 autoFocus
-                className="icon-button"
-                aria-label="Close"
-                onClick={() => setExpanded(null)}
-              >
-                <X />
-              </button>
-            </header>
-            <p className="full-quanta-text">{expanded.body}</p>
+                aria-label={
+                  editing.kind === "space" ? "Space name" : "Quanta text"
+                }
+                rows={editing.kind === "space" ? 1 : 5}
+                value={editText}
+                onChange={(e) => setEditText(e.target.value)}
+              />
+            ) : (
+              <p>
+                {deleting?.kind === "space"
+                  ? "This deletes the space and all quanta inside it on your synced devices."
+                  : "This deletes the quanta on your synced devices."}
+              </p>
+            )}
             <button
-              className="icon-button"
-              aria-label="Copy quanta"
-              onClick={() => copy(expanded.body)}
+              className="soft-button primary-button"
+              disabled={busy || (!!editing && !editText.trim())}
             >
-              <Copy />
+              {editing ? "Save" : "Delete"}
             </button>
-          </section>
+            <button
+              type="button"
+              className="soft-button"
+              disabled={busy}
+              onClick={() => {
+                setEditing(null);
+                setDeleting(null);
+              }}
+            >
+              Cancel
+            </button>
+          </form>
         </div>
       )}
     </section>

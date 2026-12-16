@@ -143,7 +143,7 @@ The user selected four equal icon buttons on the phone Tunnel page: Attach, OCR,
 ## Review round 2 (2026-11-01)
 
 - History (both platforms) and Singularity (desktop): the segmented control and search stay fixed; only the list scrolls.
-- Scroll fades are short (16dp on Android, 14px on desktop) and appear only while more content lies past that edge. Android uses `FadeScroll` in `apps/mobile/src/DuskPrimitives.tsx`, because React Native draws a plain `fadingEdgeLength` at full strength even at the scroll limits.
+- Scroll fades are short (10dp on Android, 9px on desktop; refined 2026-11-01) and appear only while more content lies past that edge. Android uses `FadeScroll` in `apps/mobile/src/DuskPrimitives.tsx`, because React Native draws a plain `fadingEdgeLength` at full strength even at the scroll limits.
 - Phone tab bar has more top and bottom padding, so icons do not touch its top edge.
 - Under mode's Tunnel button is mint with `onPrimary` bold text, 60 tall, and uses the same rounded-rectangle radius as Attach and Paste (not a pill).
 - The horizontal rail is a 60-tall pill with a 46px round mint thumb and a centered "SLIDE TO SEND" label that fades as the thumb moves. No dots. The vertical rail keeps its dots.
@@ -158,3 +158,7 @@ The user selected four equal icon buttons on the phone Tunnel page: Attach, OCR,
 - Desktop shows no scrollbars anywhere; scroll edges fade instead.
 - Desktop History grid cards keep download-all in the bottom action row, next to expand and copy, not beside the stack. Grid photo previews are 210×200, with 138×170 prints. File tiles in grid cards use a 64px art band. Card content rows grow to fit, so tiles never push into the meta line. Focus rings inside clipped tiles sit inset.
 - Desktop settings and Linked devices: titles start at the left, after the back arrow. The heading and content share an 880px max width, centered in wide windows.
+
+## Singularity QoL follow-up (2026-11-01)
+
+The user selected editing/deletion for raw quanta, space entries and spaces. Following grid feedback, each card has a three-dot menu with Edit and Delete; separate pencil buttons and delete swipes are removed. Delete still requires confirmation, including explicit deletion of a space's contents. Android Back inside a space returns to the spaces list after keyboard dismissal. Equal-width outer slots fix the padded unpaired space card. The pinned composer grows to three lines; Enter inserts a newline and Ctrl+Enter saves on desktop. Expanded-quanta dialogs animate both ways. Transient feedback animates, clears sooner, and uses measured phone tab-bar clearance. This extends the original study; current rules and timing live in [system](system.md#singularity-and-feedback-refinement-2026-11-01). H18 retains manual acceptance.

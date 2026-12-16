@@ -51,6 +51,10 @@ export const bridge = {
     native
       ? invoke<void>("save_attachment", { id, index })
       : Promise.reject(new Error("Use the desktop app to save files.")),
+  saveAllPhotos: (id: string) =>
+    native
+      ? invoke<void>("save_all_photos", { id })
+      : Promise.reject(new Error("Use the desktop app to save files.")),
   rename: (name: string) =>
     native ? invoke<void>("rename_device", { name }) : Promise.resolve(),
   singularitySecret: () => invoke<string | null>("get_singularity_secret"),

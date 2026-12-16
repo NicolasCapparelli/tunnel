@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type RefObject } from "react";
 import {
   Linking,
+  Alert,
+  Keyboard,
   Modal,
   Pressable,
   Text,
@@ -17,7 +19,12 @@ import {
   X,
 } from "lucide-react-native";
 import * as Clipboard from "expo-clipboard";
-import { FadeScroll, HoldSurface } from "./DuskPrimitives";
+import {
+  FadeScroll,
+  HoldSurface,
+  MotionModal,
+  MotionPresence,
+} from "./DuskPrimitives";
 import { pairRows } from "./layout";
 import * as SecureStore from "expo-secure-store";
 import * as Crypto from "expo-crypto";
@@ -34,6 +41,9 @@ import {
 } from "@tunnel/shared/singularity-auth";
 import {
   openSingularity,
+  editSingularity,
+  deleteSingularity,
+  type SingularityTarget,
   singularityEntryContent,
   singularityEntryText,
   rawQuanta,
@@ -97,12 +107,19 @@ function expoExecutor(database: SQLite.SQLiteDatabase): SqlExecutor {
 
 export default function SingularityPanel({
   accountOnly = false,
+  active = true,
+  backHandler,
   onSettings,
   onTunnel,
+  onSaver,
 }: {
   accountOnly?: boolean;
+  active?: boolean;
+  backHandler?: RefObject<(() => boolean) | null>;
   onSettings: () => void;
   onTunnel: (text: string) => void;
+  /** Receives a raw-quanta saver while signed in, and null otherwise. */
+  onSaver?: (save: ((text: string) => Promise<void>) | null) => void;
 }) {
   const tokens = useAuroraTokens();
   const c = {
@@ -135,10 +152,75 @@ export default function SingularityPanel({
     body: string;
   } | null>(null);
   const [move, setMove] = useState<{
-    item: RawQuanta | SingularityEntry;
+    item: RawQuanta | SingularityEntry | SingularitySpaceRecord;
     y: number;
   } | null>(null);
+  const [choosingSpace, setChoosingSpace] = useState(false);
+  const openActions = (
+    item: RawQuanta | SingularityEntry | SingularitySpaceRecord,
+    y: number,
+  ) => {
+    setChoosingSpace(false);
+    setMove({ item, y });
+  };
   const viewport = useWindowDimensions();
+  const [editing, setEditing] = useState<SingularityTarget | null>(null);
+  const [editText, setEditText] = useState("");
+  const [inputHeight, setInputHeight] = useState(52);
+  useEffect(() => {
+    if (!backHandler) return;
+    backHandler.current = () => {
+      if (!active || accountOnly || !selectedSpace) return false;
+      if (Keyboard.isVisible()) {
+        Keyboard.dismiss();
+        return true;
+      }
+      setSelectedSpace("");
+      setSearch("");
+      setText("");
+      return true;
+    };
+    return () => {
+      backHandler.current = null;
+    };
+  }, [active, accountOnly, selectedSpace, backHandler]);
+  const beginEdit = (target: SingularityTarget, value: string) => {
+    setEditing(target);
+    setEditText(value);
+  };
+  async function saveEdit() {
+    if (!runtime || !editing || busy) return;
+    setBusy(true);
+    try {
+      await editSingularity(runtime.db, editing, editText);
+      setEditing(null);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const confirmDelete = (target: SingularityTarget) =>
+    Alert.alert(
+      target.kind === "space" ? "Delete space?" : "Delete quanta?",
+      target.kind === "space"
+        ? "This deletes the space and all quanta inside it on your synced devices."
+        : "This deletes the quanta on your synced devices.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: () => {
+            if (!runtime || busy) return;
+            setBusy(true);
+            void deleteSingularity(runtime.db, target)
+              .catch((e) => setError(e.message))
+              .finally(() => setBusy(false));
+          },
+        },
+      ],
+    );
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [syncLabel, setSyncLabel] = useState("Connecting…");
@@ -285,6 +367,24 @@ export default function SingularityPanel({
       setBusy(false);
     }
   }
+  useEffect(() => {
+    if (!onSaver) return;
+    onSaver(
+      runtime
+        ? async (value) => {
+            await runtime.db.write((tx) =>
+              tx.put(rawQuanta, {
+                id: Crypto.randomUUID(),
+                text: value,
+                createdAt: Date.now(),
+                sourceDevice: "android",
+              }),
+            );
+          }
+        : null,
+    );
+    return () => onSaver(null);
+  }, [runtime, onSaver]);
   async function addRaw() {
     const value = text.trim();
     if (!runtime || !value || busy) return;
@@ -354,7 +454,7 @@ export default function SingularityPanel({
     }
   }
   async function moveTo(spaceId: string) {
-    if (!runtime || !move || busy) return;
+    if (!runtime || !move || "name" in move.item || busy) return;
     const item = move.item;
     setBusy(true);
     try {
@@ -388,7 +488,7 @@ export default function SingularityPanel({
   }
   useEffect(() => {
     if (!notice) return;
-    const timer = setTimeout(() => setNotice(""), 2500);
+    const timer = setTimeout(() => setNotice(""), 1600);
     return () => clearTimeout(timer);
   }, [notice]);
   const field = {
@@ -473,8 +573,8 @@ export default function SingularityPanel({
           </Text>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Move quanta to a space"
-            onPress={(e) => setMove({ item, y: e.nativeEvent.pageY })}
+            accessibilityLabel="Quanta actions"
+            onPress={(e) => openActions(item, e.nativeEvent.pageY)}
             style={{ padding: 8 }}
           >
             <MoreHorizontal size={19} color={c.muted} />
@@ -503,7 +603,11 @@ export default function SingularityPanel({
     );
   };
   const selected = spaces.find((space) => space.id === selectedSpace);
-  const menuHeight = Math.min(300, 48 + spaces.length * 48);
+  const menuHeight = choosingSpace
+    ? Math.min(340, 96 + spaces.length * 48)
+    : move && "name" in move.item
+      ? 112
+      : 160;
   const menuTop = move
     ? move.y - menuHeight > 36
       ? move.y - menuHeight
@@ -608,7 +712,7 @@ export default function SingularityPanel({
                   accessibilityState={{ selected: section === key }}
                   onPress={() => {
                     setSection(key);
-                    if (key === "structured") setSelectedSpace("");
+                    setSelectedSpace("");
                     setSearch("");
                     setText("");
                   }}
@@ -711,42 +815,69 @@ export default function SingularityPanel({
                     style={{ flexDirection: "row", gap: 12 }}
                   >
                     {row.map((space) => (
-                      <Pressable
-                        key={space.id}
-                        accessibilityRole="button"
-                        onPress={() => {
-                          setSelectedSpace(space.id);
-                          setSearch("");
-                        }}
-                        style={{
-                          flex: 1,
-                          minWidth: 0,
-                          backgroundColor: c.paper,
-                          padding: 18,
-                          borderRadius: 20,
-                          borderWidth: 1,
-                          borderColor: c.line,
-                          gap: 6,
-                        }}
-                      >
-                        <Text
+                      <View key={space.id} style={{ flex: 1, minWidth: 0 }}>
+                        <View
                           style={{
-                            color: c.ink,
-                            fontFamily: "DMSans_600SemiBold",
-                            fontSize: 17,
+                            flex: 1,
+                            backgroundColor: c.paper,
+                            borderRadius: 20,
                           }}
                         >
-                          {space.name}
-                        </Text>
-                        <Text style={{ color: c.muted, fontSize: 12 }}>
-                          {
-                            entries.filter(
-                              (entry) => entry.spaceId === space.id,
-                            ).length
-                          }{" "}
-                          quanta
-                        </Text>
-                      </Pressable>
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => {
+                              setSelectedSpace(space.id);
+                              setSearch("");
+                            }}
+                            style={{
+                              flex: 1,
+                              minWidth: 0,
+                              backgroundColor: c.paper,
+                              padding: 18,
+                              borderRadius: 20,
+                              borderWidth: 1,
+                              borderColor: c.line,
+                              gap: 6,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                color: c.ink,
+                                fontFamily: "DMSans_600SemiBold",
+                                fontSize: 17,
+                              }}
+                            >
+                              {space.name}
+                            </Text>
+                            <Text style={{ color: c.muted, fontSize: 12 }}>
+                              {
+                                entries.filter(
+                                  (entry) => entry.spaceId === space.id,
+                                ).length
+                              }{" "}
+                              quanta
+                            </Text>
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                justifyContent: "flex-end",
+                              }}
+                            >
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={`Actions for ${space.name}`}
+                                onPress={(e) => {
+                                  e.stopPropagation();
+                                  openActions(space, e.nativeEvent.pageY);
+                                }}
+                                style={{ padding: 8 }}
+                              >
+                                <MoreHorizontal size={19} color={c.muted} />
+                              </Pressable>
+                            </View>
+                          </Pressable>
+                        </View>
+                      </View>
                     ))}
                     {row.length === 1 && <View style={{ flex: 1 }} />}
                   </View>
@@ -784,10 +915,26 @@ export default function SingularityPanel({
                 placeholderTextColor={c.muted}
                 value={text}
                 onChangeText={setText}
-                style={[field, { flex: 1, height: 52 }]}
-                onSubmitEditing={() =>
-                  void (section === "raw" ? addRaw() : addEntry())
+                multiline
+                submitBehavior="newline"
+                onContentSizeChange={(e) =>
+                  setInputHeight(
+                    Math.max(
+                      52,
+                      Math.min(98, e.nativeEvent.contentSize.height),
+                    ),
+                  )
                 }
+                style={[
+                  field,
+                  {
+                    flex: 1,
+                    height: text ? inputHeight : 52,
+                    maxHeight: 98,
+                    lineHeight: 24,
+                    textAlignVertical: "top",
+                  },
+                ]}
               />
               <Pressable
                 accessibilityRole="button"
@@ -845,29 +992,31 @@ export default function SingularityPanel({
           </Text>
         </Pressable>
       )}
-      {!!notice && (
-        <View
-          pointerEvents="none"
-          style={{
-            position: "absolute",
-            bottom: 80,
-            alignSelf: "center",
-            padding: 12,
-            borderRadius: 18,
-            backgroundColor: c.primary,
-          }}
-        >
-          <Text
-            accessibilityLiveRegion="polite"
-            style={{ color: nativeColor(tokens.onPrimary) }}
+      <MotionPresence
+        visible={!!notice}
+        style={{ position: "absolute", bottom: 80, alignSelf: "center" }}
+      >
+        {!!notice && (
+          <View
+            pointerEvents="none"
+            style={{
+              padding: 12,
+              borderRadius: 18,
+              backgroundColor: c.primary,
+            }}
           >
-            {notice}
-          </Text>
-        </View>
-      )}
+            <Text
+              accessibilityLiveRegion="polite"
+              style={{ color: c.onPrimary }}
+            >
+              {notice}
+            </Text>
+          </View>
+        )}
+      </MotionPresence>
       <Modal visible={!!move} transparent onRequestClose={() => setMove(null)}>
         <Pressable
-          accessibilityLabel="Close move menu"
+          accessibilityLabel="Close actions menu"
           onPress={() => setMove(null)}
           style={{ flex: 1, backgroundColor: "rgba(14,20,28,.15)" }}
         >
@@ -887,27 +1036,77 @@ export default function SingularityPanel({
               elevation: 12,
             }}
           >
-            <Text style={{ color: c.muted, padding: 8, fontSize: 12 }}>
-              Move to space
-            </Text>
-            <FadeScroll>
-              {spaces.length ? (
-                spaces.map((space) =>
-                  button(space.name, () => void moveTo(space.id), busy),
-                )
-              ) : (
-                <Text style={{ color: c.muted, padding: 12 }}>
-                  Create a space first.
+            {move && !choosingSpace ? (
+              <>
+                {button(
+                  "Edit",
+                  () => {
+                    const item = move.item;
+                    setMove(null);
+                    beginEdit(
+                      {
+                        kind:
+                          "name" in item
+                            ? "space"
+                            : "text" in item
+                              ? "raw"
+                              : "entry",
+                        id: item.id,
+                      },
+                      "name" in item
+                        ? item.name
+                        : "text" in item
+                          ? item.text
+                          : singularityEntryText(item),
+                    );
+                  },
+                  busy,
+                )}
+                {button(
+                  "Delete",
+                  () => {
+                    const item = move.item;
+                    setMove(null);
+                    confirmDelete({
+                      kind:
+                        "name" in item
+                          ? "space"
+                          : "text" in item
+                            ? "raw"
+                            : "entry",
+                      id: item.id,
+                    });
+                  },
+                  busy,
+                )}
+                {!("name" in move.item) &&
+                  button("Move to space", () => setChoosingSpace(true), busy)}
+              </>
+            ) : (
+              <>
+                {button("Back", () => setChoosingSpace(false))}
+                <Text style={{ color: c.muted, padding: 8, fontSize: 12 }}>
+                  Move to space
                 </Text>
-              )}
-            </FadeScroll>
+                <FadeScroll>
+                  {spaces.length ? (
+                    spaces.map((space) =>
+                      button(space.name, () => void moveTo(space.id), busy),
+                    )
+                  ) : (
+                    <Text style={{ color: c.muted, padding: 12 }}>
+                      Create a space first.
+                    </Text>
+                  )}
+                </FadeScroll>
+              </>
+            )}
           </Pressable>
         </Pressable>
       </Modal>
-      <Modal
+      <MotionModal
         visible={createSpace || !!expanded}
-        transparent
-        onRequestClose={() => {
+        onClose={() => {
           setCreateSpace(false);
           setExpanded(null);
         }}
@@ -996,7 +1195,52 @@ export default function SingularityPanel({
             )}
           </Pressable>
         </Pressable>
-      </Modal>
+      </MotionModal>
+      <MotionModal
+        visible={!!editing}
+        onClose={() => !busy && setEditing(null)}
+      >
+        <Pressable
+          onPress={() => !busy && setEditing(null)}
+          style={{
+            flex: 1,
+            justifyContent: "center",
+            padding: 20,
+            backgroundColor: "rgba(14,20,28,.72)",
+          }}
+        >
+          <Pressable
+            onPress={(e) => e.stopPropagation()}
+            style={{
+              padding: 20,
+              gap: 16,
+              borderRadius: 22,
+              backgroundColor: c.deep,
+            }}
+          >
+            <Text style={{ color: c.ink, fontSize: 22 }}>
+              Edit {editing?.kind === "space" ? "space" : "quanta"}
+            </Text>
+            <TextInput
+              autoFocus
+              accessibilityLabel={
+                editing?.kind === "space" ? "Space name" : "Quanta text"
+              }
+              multiline={editing?.kind !== "space"}
+              value={editText}
+              onChangeText={setEditText}
+              style={[field, { maxHeight: 240 }]}
+            />
+            {button(
+              "Save",
+              () => void saveEdit(),
+              busy || !editText.trim(),
+              true,
+            )}
+            {button("Cancel", () => setEditing(null), busy)}
+          </Pressable>
+        </Pressable>
+      </MotionModal>
     </View>
   );
 }

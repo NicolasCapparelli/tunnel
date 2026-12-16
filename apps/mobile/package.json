@@ -5,7 +5,7 @@
   "main": "index.ts",
   "scripts": {
     "start": "expo start",
-    "android": "expo run:android",
+    "android": "node ../../tools/platform-command.mjs android",
     "typecheck": "tsc --noEmit",
     "bundle:android": "expo export --platform android"
   },

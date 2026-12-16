@@ -715,6 +715,182 @@ pub async fn save_attachment(
 }
 
 #[tauri::command]
+pub async fn save_all_photos(
+    id: String,
+    state: tauri::State<'_, TunnelState>,
+) -> Result<(), String> {
+    let files = {
+        let s = state.inner.lock().await;
+        let q = &s
+            .disk
+            .history
+            .iter()
+            .find(|t| t.quanta.id == id)
+            .ok_or("Transfer not found")?
+            .quanta;
+        q.attachments
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.mime_type.starts_with("image/"))
+            .map(|(index, a)| {
+                (
+                    s.path
+                        .parent()
+                        .unwrap()
+                        .join(format!("attachments/{}/{index}", q.id)),
+                    a.name.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    if files.is_empty() {
+        return Err("No photos to save".into());
+    }
+    let Some(folder) = rfd::AsyncFileDialog::new()
+        .set_title("Save all photos to folder")
+        .pick_folder()
+        .await
+    else {
+        return Ok(());
+    };
+    tokio::task::spawn_blocking(move || export_photos(folder.path(), &files))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn export_photos(folder: &std::path::Path, files: &[(PathBuf, String)]) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    for (saved, (source, name)) in files.iter().enumerate() {
+        let result = (|| -> Result<(), String> {
+            let mut input = std::fs::File::open(source).map_err(|e| e.to_string())?;
+            let clean: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let clean = clean.trim_end_matches(['.', ' ']);
+            let clean = if clean.is_empty() {
+                "photo".to_string()
+            } else {
+                clean.to_string()
+            };
+            let base = std::path::Path::new(&clean);
+            let stem = base.file_stem().unwrap_or_default().to_string_lossy();
+            let extension = base
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            let reserved = stem.split('.').next().unwrap_or("").to_ascii_uppercase();
+            let stem = if [
+                "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+                "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+                "LPT9",
+            ]
+            .contains(&reserved.as_str())
+            {
+                format!("_{stem}")
+            } else {
+                stem.into_owned()
+            };
+            for suffix in 0u64.. {
+                let name = if suffix == 0 {
+                    format!("{stem}{extension}")
+                } else {
+                    format!("{stem} ({suffix}){extension}")
+                };
+                let target = folder.join(name);
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)
+                {
+                    Ok(mut output) => {
+                        if let Err(error) = std::io::copy(&mut input, &mut output) {
+                            drop(output);
+                            let _ = std::fs::remove_file(target);
+                            return Err(error.to_string());
+                        }
+                        return Ok(());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            unreachable!()
+        })();
+        if let Err(error) = result {
+            return Err(format!(
+                "Saved {saved} of {} photos. Could not save {name}: {error}",
+                files.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod photo_export_tests {
+    use super::*;
+
+    #[test]
+    fn exports_without_overwriting_or_escaping_the_folder() {
+        let folder = std::env::temp_dir().join(format!("tunnel-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let source = folder.join("source");
+        std::fs::write(&source, b"new photo").unwrap();
+        std::fs::write(folder.join("photo.jpg"), b"existing photo").unwrap();
+        export_photos(
+            &folder,
+            &[
+                (source.clone(), "photo.jpg".into()),
+                (source.clone(), "photo.jpg".into()),
+                (source.clone(), "../escape.jpg".into()),
+                (source.clone(), "CON.jpg".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(folder.join("photo.jpg")).unwrap(),
+            b"existing photo"
+        );
+        for name in [
+            "photo (1).jpg",
+            "photo (2).jpg",
+            ".._escape.jpg",
+            "_CON.jpg",
+        ] {
+            assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"new photo");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn reports_partial_export_and_keeps_previous_photos() {
+        let folder = std::env::temp_dir().join(format!("tunnel-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let source = folder.join("source");
+        std::fs::write(&source, b"photo").unwrap();
+        let error = export_photos(
+            &folder,
+            &[
+                (source, "ok.jpg".into()),
+                (folder.join("missing"), "missing.jpg".into()),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.starts_with("Saved 1 of 2 photos."));
+        assert_eq!(std::fs::read(folder.join("ok.jpg")).unwrap(), b"photo");
+        assert!(!folder.join("missing.jpg").exists());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+}
+
+#[tauri::command]
 pub async fn preview_attachment(
     id: String,
     index: usize,
@@ -744,10 +920,14 @@ pub async fn preview_attachment(
     };
     let (source, mime) = source;
     let full = full.unwrap_or(false);
-    let permit = (if full { VIEWER.clone() } else { THUMBNAILS.clone() })
-        .acquire_owned()
-        .await
-        .map_err(|e| e.to_string())?;
+    let permit = (if full {
+        VIEWER.clone()
+    } else {
+        THUMBNAILS.clone()
+    })
+    .acquire_owned()
+    .await
+    .map_err(|e| e.to_string())?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         if full {

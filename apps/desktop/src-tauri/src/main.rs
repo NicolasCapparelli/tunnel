@@ -123,6 +123,7 @@ fn main() {
             pairing,
             send_text,
             save_attachment,
+            save_all_photos,
             preview_attachment,
             pick_attachments,
             preview_draft,

@@ -2114,6 +2114,29 @@ body,
 .to-line strong {
   color: var(--ink);
 }
+/* Destination chips mirror the phone's selectable recipient chips. */
+.to-line .destination-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid var(--line);
+  border-radius: 30px;
+  padding: 5px 11px;
+  background: var(--aurora-colors-surfaceContainerLow);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.to-line .destination-chip.selected {
+  border-color: var(--accent);
+}
+.to-line .destination-chip svg {
+  color: var(--accent);
+}
+.to-line .destination-chip:disabled {
+  cursor: default;
+}
 .to-line .connection-pill {
   margin-left: auto;
   padding: 5px 9px;
@@ -3017,7 +3040,9 @@ body,
   color: var(--ink);
 }
 /* File tiles (PDF, video, …) sit on the dark card so their icons stay visible. */
-.dusk-shell .quanta-attachment:not(.photo-print .quanta-attachment) .attachment-art {
+.dusk-shell
+  .quanta-attachment:not(.photo-print .quanta-attachment)
+  .attachment-art {
   background: var(--aurora-colors-surfaceContainerHighest);
   color: var(--accent);
 }
@@ -3057,7 +3082,9 @@ body,
   min-height: 72px;
 }
 /* Search fields match the height of the segmented switcher beside them. */
-.dusk-shell :is(.singularity-tools, .history-tools) :is(.segmented, .search-field) {
+.dusk-shell
+  :is(.singularity-tools, .history-tools)
+  :is(.segmented, .search-field) {
   box-sizing: border-box;
   height: 46px;
 }
@@ -3074,7 +3101,10 @@ body,
 .dusk-shell :is(.singularity-tools, .history-tools) .search-field input {
   font-size: 14px;
 }
-.dusk-shell :is(.singularity-tools, .history-tools) .search-field input::placeholder {
+.dusk-shell
+  :is(.singularity-tools, .history-tools)
+  .search-field
+  input::placeholder {
   font-size: 14px;
 }
 .dusk-shell :is(.singularity-tools, .history-tools) .segmented button {
@@ -3227,7 +3257,10 @@ body,
   initial-value: 0px;
 }
 @supports (animation-timeline: scroll()) {
-  .dusk-shell .workspace:not(.workspace-send):not(.workspace-singularity):not(.workspace-history),
+  .dusk-shell
+    .workspace:not(.workspace-send):not(.workspace-singularity):not(
+      .workspace-history
+    ),
   .singularity-scroll,
   .dusk-shell .recent-list,
   .composer-attachments {
@@ -3252,12 +3285,12 @@ body,
     --fade-top: 0px;
   }
   to {
-    --fade-top: 14px;
+    --fade-top: 9px;
   }
 }
 @keyframes fade-bottom-edge {
   from {
-    --fade-bottom: 14px;
+    --fade-bottom: 9px;
   }
   to {
     --fade-bottom: 0px;
@@ -3338,7 +3371,9 @@ body,
 .quanta-grid .history-attachments > .quanta-attachment {
   margin-top: 6px;
 }
-.quanta-grid .quanta-attachment:not(.photo-print .quanta-attachment) .attachment-art {
+.quanta-grid
+  .quanta-attachment:not(.photo-print .quanta-attachment)
+  .attachment-art {
   height: 64px;
 }
 /* Focus rings inside clipped tiles sit inside the button so they are not cut off. */
@@ -3359,4 +3394,110 @@ body,
 }
 .dusk-shell .workspace-settings > .page-heading {
   margin-bottom: 18px;
+}
+
+/* Shared feedback/dialog presence keeps content mounted through the exit. */
+.motion-layer {
+  display: contents;
+}
+.motion-layer > .modal-scrim,
+.motion-layer > .toast {
+  animation: feedback-in 200ms ease-out both;
+}
+.motion-layer > .modal-scrim > .quanta-dialog {
+  animation: dialog-in 220ms ease-out both;
+}
+.motion-layer.leaving > .modal-scrim,
+.motion-layer.leaving > .toast {
+  animation: feedback-out 170ms ease-in both;
+  pointer-events: none;
+}
+.motion-layer.leaving > .modal-scrim > .quanta-dialog {
+  animation: dialog-out 170ms ease-in both;
+}
+@keyframes feedback-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes feedback-out {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes dialog-in {
+  from {
+    transform: translateY(12px) scale(0.98);
+  }
+  to {
+    transform: none;
+  }
+}
+@keyframes dialog-out {
+  to {
+    transform: translateY(10px) scale(0.98);
+  }
+}
+.card-fill,
+.card-fill > .singularity-quanta {
+  height: 100%;
+  min-width: 0;
+}
+.space-tile {
+  height: 100%;
+  background: var(--aurora-colors-surfaceContainer);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  display: flex;
+  flex-direction: column;
+}
+.space-tile .space-card {
+  border: 0;
+  width: 100%;
+  flex: 1;
+}
+.space-tile .quanta-icon-actions {
+  justify-content: flex-end;
+  padding: 0 12px 8px;
+}
+.singularity-composer {
+  height: auto;
+  min-height: 52px;
+  align-items: flex-end;
+}
+.singularity-composer textarea {
+  min-height: 52px;
+  max-height: 100px;
+  min-width: 0;
+  flex: 1;
+  resize: none;
+  border-radius: 16px;
+  padding: 13px 16px;
+  line-height: 24px;
+  background: var(--aurora-colors-surfaceContainerHighest);
+  color: var(--ink);
+  border: 1px solid var(--line);
+}
+.confirm-dialog textarea {
+  width: 100%;
+  max-height: 50vh;
+  resize: vertical;
+}
+@media (prefers-reduced-motion: reduce) {
+  .motion-layer > .modal-scrim,
+  .motion-layer > .toast,
+  .motion-layer > .modal-scrim > .quanta-dialog {
+    animation-duration: 1ms;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .motion-layer.leaving > .modal-scrim,
+  .motion-layer.leaving > .toast,
+  .motion-layer.leaving > .modal-scrim > .quanta-dialog {
+    animation-duration: 1ms;
+  }
 }

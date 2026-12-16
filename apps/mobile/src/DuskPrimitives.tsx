@@ -32,6 +32,7 @@ import Svg, {
 import { ChevronLeft, ChevronRight, Copy, Send, X } from "lucide-react-native";
 import * as Clipboard from "expo-clipboard";
 import * as FS from "expo-file-system/legacy";
+import { useAuroraTokens, nativeColor } from "@aurora/react-native";
 import type { Attachment } from "@tunnel/shared";
 
 // Observe touches without taking the responder from selectable text or vertical scrolling.
@@ -440,8 +441,9 @@ function useReducedMotion() {
 
 // Short, self-dismissing confirmation that also shows above modals.
 export function quickToast(message: string, fallback?: (m: string) => void) {
-  if (Platform.OS === "android") ToastAndroid.show(message, ToastAndroid.SHORT);
-  else fallback?.(message);
+  if (fallback) fallback(message);
+  else if (Platform.OS === "android")
+    ToastAndroid.show(message, ToastAndroid.SHORT);
 }
 
 export function PhotoViewer({
@@ -453,6 +455,13 @@ export function PhotoViewer({
   onClose: () => void;
   onMessage: (value: string) => void;
 }) {
+  const tokens = useAuroraTokens();
+  const [feedback, setFeedback] = useState("");
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = setTimeout(() => setFeedback(""), 1400);
+    return () => clearTimeout(timer);
+  }, [feedback]);
   const [items, setItems] = useState<Attachment[]>([]);
   const [index, setIndex] = useState(0);
   const [direction, setDirection] = useState(0);
@@ -523,8 +532,8 @@ export function PhotoViewer({
     const photo = items[index];
     if (!photo) return;
     void copyPhoto(photo)
-      .then(() => quickToast("Photo copied", onMessage))
-      .catch((e: Error) => quickToast(e.message, onMessage));
+      .then(() => setFeedback("Photo copied"))
+      .catch((e: Error) => setFeedback(e.message));
   };
   // Fit the print to the photo instead of letterboxing it in a fixed box.
   const pad = 8;
@@ -674,6 +683,28 @@ export function PhotoViewer({
           </Pressable>
         </Animated.View>
       </Pressable>
+      <MotionPresence
+        visible={!!feedback}
+        style={{ position: "absolute", bottom: 40, alignSelf: "center" }}
+      >
+        {!!feedback && (
+          <View
+            pointerEvents="none"
+            style={{
+              backgroundColor: nativeColor(tokens.primary),
+              padding: 12,
+              borderRadius: 16,
+            }}
+          >
+            <Text
+              accessibilityLiveRegion="polite"
+              style={{ color: nativeColor(tokens.onPrimary) }}
+            >
+              {feedback}
+            </Text>
+          </View>
+        )}
+      </MotionPresence>
     </Modal>
   );
 }
@@ -696,7 +727,7 @@ function useFadeEdges({
   };
   return {
     horizontal,
-    fadingEdgeLength: { start: edges.start ? 16 : 0, end: edges.end ? 16 : 0 },
+    fadingEdgeLength: { start: edges.start ? 10 : 0, end: edges.end ? 10 : 0 },
     scrollEventThrottle: 32,
     onScroll: (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       const { contentOffset, layoutMeasurement, contentSize } = e.nativeEvent;
@@ -734,4 +765,80 @@ export function FadeScroll(props: ScrollViewProps) {
 
 export function FadeList<T>(props: FlatListProps<T>) {
   return <FlatList {...props} {...useFadeEdges(props)} />;
+}
+
+export function MotionPresence({
+  visible,
+  children,
+  style,
+}: {
+  visible: boolean;
+  children: ReactNode;
+  style?: ViewStyle;
+}) {
+  const progress = useRef(new Animated.Value(0)).current;
+  const saved = useRef(children);
+  if (visible) saved.current = children;
+  const reduced = useReducedMotion();
+  useEffect(() => {
+    const animation = Animated.timing(progress, {
+      toValue: visible ? 1 : 0,
+      duration: reduced ? 0 : visible ? 200 : 160,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [visible, reduced]);
+  return (
+    <Animated.View
+      pointerEvents={visible ? "auto" : "none"}
+      style={[
+        style,
+        {
+          opacity: progress,
+          transform: [
+            {
+              translateY: progress.interpolate({
+                inputRange: [0, 1],
+                outputRange: [10, 0],
+              }),
+            },
+          ],
+        },
+      ]}
+    >
+      {saved.current}
+    </Animated.View>
+  );
+}
+
+export function MotionModal({
+  visible,
+  onClose,
+  children,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const [mounted, setMounted] = useState(visible);
+  const content = useRef(children);
+  if (visible) content.current = children;
+  const reduced = useReducedMotion();
+  useEffect(() => {
+    if (visible) {
+      setMounted(true);
+      return;
+    }
+    const timer = setTimeout(() => setMounted(false), reduced ? 0 : 170);
+    return () => clearTimeout(timer);
+  }, [visible, reduced]);
+  return (
+    <Modal transparent visible={mounted} onRequestClose={onClose}>
+      <MotionPresence visible={visible} style={{ flex: 1 }}>
+        {content.current}
+      </MotionPresence>
+    </Modal>
+  );
 }

@@ -1,3 +1,4 @@
+import { MotionLayer } from "./Motion";
 import axisMark from "../../../assets/tunnel.svg";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuroraController, useAuroraState } from "@aurora/react";
@@ -151,11 +152,7 @@ function AttachmentTile({
   );
 }
 function saveAllPhotos(q: Transfer, notify: (e: unknown) => void) {
-  void (async () => {
-    for (const [index, a] of (q.attachments ?? []).entries())
-      if (a.mimeType.startsWith("image/"))
-        await bridge.saveAttachment(q.id, index);
-  })().catch(notify);
+  void bridge.saveAllPhotos(q.id).catch(notify);
 }
 function AttachmentHistory({
   q,
@@ -457,6 +454,33 @@ export default function App() {
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const picker = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
+  // The Singularity chip exists only while the panel holds a signed-in vault.
+  const [singularitySave, setSingularitySave] = useState<
+    ((text: string) => Promise<void>) | null
+  >(null);
+  const receiveSingularitySaver = useCallback(
+    (save: ((text: string) => Promise<void>) | null) =>
+      setSingularitySave(() => save),
+    [],
+  );
+  const [toSingularity, setToSingularity] = useState(
+    () => localStorage.getItem("tunnel-to-singularity") === "true",
+  );
+  const [toPhone, setToPhone] = useState(
+    () => localStorage.getItem("tunnel-to-phone") !== "false",
+  );
+  const singularityOn = toSingularity && !!singularitySave;
+  // Without the Singularity chip the phone is the only destination.
+  const phoneOn = !singularitySave || toPhone;
+  const toggleDestination = (target: "phone" | "singularity") => {
+    if (busy) return;
+    const [value, set, key] =
+      target === "phone"
+        ? [toPhone, setToPhone, "tunnel-to-phone"]
+        : [toSingularity, setToSingularity, "tunnel-to-singularity"];
+    set(!value);
+    localStorage.setItem(key, String(!value));
+  };
   const [toast, setToast] = useState("");
   const [flash, setFlashState] = useState<{ text: string; n: number }>();
   const setFlash = (text: string) =>
@@ -512,7 +536,7 @@ export default function App() {
   }, [text]);
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(""), 5000);
+    const t = setTimeout(() => setToast(""), 1800);
     return () => clearTimeout(t);
   }, [toast]);
   useEffect(() => {
@@ -565,16 +589,29 @@ export default function App() {
       notify(e);
       return;
     }
-    if (!state?.connected) {
+    const files = retry?.attachments ?? attachments;
+    const vault = !retry && singularityOn ? singularitySave : null;
+    const phone = !!retry || phoneOn;
+    if (!phone && !vault) {
+      setToast("Choose a destination.");
+      return;
+    }
+    if (vault && files.length) {
+      setToast(
+        "Singularity saves text only. Remove attachments or deselect Singularity.",
+      );
+      return;
+    }
+    if (phone && !state?.connected) {
       setToast("Link your phone and keep both devices on the same Wi-Fi.");
       return;
     }
-    const files = retry?.attachments ?? attachments;
     setBusy(true);
     setSheen((v) => v + 1);
     try {
       await Promise.all([
-        bridge.send(draft, retry?.id ?? crypto.randomUUID(), files),
+        phone && bridge.send(draft, retry?.id ?? crypto.randomUUID(), files),
+        vault?.(draft.trim()),
         new Promise((resolve) => setTimeout(resolve, 1100)),
       ]);
       if (!retry) {
@@ -582,7 +619,11 @@ export default function App() {
         setAttachments((current) => (current === files ? [] : current));
       }
       setPrompt(nextPrompt);
-      setToast("Quanta received on " + state.peerName + ".");
+      const names = [
+        ...(phone ? [state?.peerName ?? "your phone"] : []),
+        ...(vault ? ["Singularity"] : []),
+      ];
+      setToast("Quanta received on " + names.join(", ") + ".");
     } catch (e) {
       notify(e);
     } finally {
@@ -812,6 +853,7 @@ export default function App() {
           </div>
         )}
         <SingularityPanel
+          onSaver={receiveSingularitySaver}
           view={
             page === "singularity"
               ? "quanta"
@@ -831,7 +873,38 @@ export default function App() {
                 <i />
               </div>
               <div className="to-line">
-                To <strong>{state?.peerName ?? "your phone"}</strong>
+                To{" "}
+                {singularitySave ? (
+                  <>
+                    <button
+                      className={`destination-chip ${phoneOn ? "selected" : ""} ${connected ? "online" : ""}`}
+                      role="checkbox"
+                      aria-checked={phoneOn}
+                      disabled={busy}
+                      onClick={() => toggleDestination("phone")}
+                    >
+                      <span
+                        className="status-dot"
+                      />
+                      {state?.peerName ?? "Your phone"}
+                      {phoneOn && <Check size={13} />}
+                    </button>
+                    <button
+                      className={`destination-chip ${toSingularity ? "selected" : ""}`}
+                      role="checkbox"
+                      aria-checked={toSingularity}
+                      title="Also save text quanta to your Singularity account"
+                      disabled={busy}
+                      onClick={() => toggleDestination("singularity")}
+                    >
+                      <Sparkles size={13} />
+                      Singularity
+                      {toSingularity && <Check size={13} />}
+                    </button>
+                  </>
+                ) : (
+                  <strong>{state?.peerName ?? "your phone"}</strong>
+                )}
                 <button
                   className={`connection-pill ${connected ? "online" : ""}`}
                   onClick={() => navigate("devices")}
@@ -976,7 +1049,12 @@ export default function App() {
               <button
                 className="tunnel-button"
                 disabled={
-                  (!text.trim() && !attachments.length) || !connected || busy
+                  busy ||
+                  !(phoneOn || singularityOn) ||
+                  (phoneOn && !connected) ||
+                  (singularityOn
+                    ? !text.trim()
+                    : !text.trim() && !attachments.length)
                 }
                 onClick={() => void send()}
               >
@@ -1515,43 +1593,45 @@ export default function App() {
           </span>
         </div>
       )}
-      {expanded && (
-        <div className="modal-scrim" onClick={() => setExpanded(null)}>
-          <section
-            className="quanta-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Full quanta"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <header>
-              <h2>Quanta from {expanded.peer}</h2>
-              <button
-                className="icon-button"
-                autoFocus
-                aria-label="Close quanta"
-                onClick={() => setExpanded(null)}
-              >
-                <X />
-              </button>
-            </header>
-            <p className="full-quanta-text">{expanded.text}</p>
-            {expanded.text && (
-              <button
-                className="soft-button"
-                onClick={() => void bridge.copy(expanded.text).catch(notify)}
-              >
-                <Copy size={16} /> Copy text
-              </button>
-            )}
-            <AttachmentHistory
-              q={expanded}
-              notify={notify}
-              onView={(q, index) => setPhoto({ q, index })}
-            />
-          </section>
-        </div>
-      )}
+      <MotionLayer visible={!!expanded}>
+        {expanded && (
+          <div className="modal-scrim" onClick={() => setExpanded(null)}>
+            <section
+              className="quanta-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Full quanta"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <header>
+                <h2>Quanta from {expanded.peer}</h2>
+                <button
+                  className="icon-button"
+                  autoFocus
+                  aria-label="Close quanta"
+                  onClick={() => setExpanded(null)}
+                >
+                  <X />
+                </button>
+              </header>
+              <p className="full-quanta-text">{expanded.text}</p>
+              {expanded.text && (
+                <button
+                  className="soft-button"
+                  onClick={() => void bridge.copy(expanded.text).catch(notify)}
+                >
+                  <Copy size={16} /> Copy text
+                </button>
+              )}
+              <AttachmentHistory
+                q={expanded}
+                notify={notify}
+                onView={(q, index) => setPhoto({ q, index })}
+              />
+            </section>
+          </div>
+        )}
+      </MotionLayer>
       {photo && (
         <PhotoViewer
           q={photo.q}
@@ -1567,14 +1647,16 @@ export default function App() {
           {flash.text}
         </div>
       )}
-      {toast && (
-        <div className="toast" role="status">
-          <span>{toast}</span>
-          <button aria-label="Dismiss message" onClick={() => setToast("")}>
-            <X size={16} />
-          </button>
-        </div>
-      )}
+      <MotionLayer visible={!!toast}>
+        {toast && (
+          <div className="toast" role="status">
+            <span>{toast}</span>
+            <button aria-label="Dismiss message" onClick={() => setToast("")}>
+              <X size={16} />
+            </button>
+          </div>
+        )}
+      </MotionLayer>
       {confirm && (
         <div className="modal-scrim">
           <section

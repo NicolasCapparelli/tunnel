@@ -1,5 +1,56 @@
 # Implementation log
 
+Earlier November entries are in the [November implementation history](history/implementation/2026-11.md).
+
+
+## 2026-11-24 — Share intake and one-folder photo export
+
+Android ShareActivity previously forwarded reviewed SEND intents to Expo. Source inspection found lossy file-note/ClipData handling and a startup-event dependency; the exact reported device failure was not reproduced. Reviewed intake now imports content-provider files while grants are valid, validates notes/attachments, stores native files and queues metadata inside the process. TunnelLink drains reviews at initial subscription, on new intents and on resume; iOS retains Expo. The launch intent contains only a wake-up flag, so external callers cannot inject private file paths. No selected/valid desktop falls back to review. Native errors show a toast; foreground-service startup failure retains the instant outbox and asks the user to open Tunnel. Temporary import copies are cleaned up. Pending review metadata does not survive process death before composer intake.
+
+Desktop App/bridge now call server.rs save_all_photos once. One folder picker exports the transfer's photos through a blocking I/O task without holding the runtime lock. Filenames are sanitized, collisions receive numeric suffixes via exclusive file creation, partial failures report how many files were saved and remove the incomplete output. Individual Save is unchanged. Added native export tests and a JS startup/repeated-share/resume regression. Updated usage, model, map, design, selected roadmap and H21; prior unrelated working-tree changes are preserved. Archived the oldest active entry to November history.
+
+Verification: workspace typechecks, 10 focused JS tests and all 11 Rust tests pass. Final Windows standalone release (1m 53s) and Android ARM64 APK (36s) builds pass. The first Android attempt could not access the Gradle cache; the authorized cache-access retry passed. The first Windows release could not replace the running executable; closed only the canonical workspace executable under the standing rebuild authorization, then rebuilt successfully. Both final artifacts are ready; no build remains running. Desktop remains closed. Source/diff, 196 affected-document local targets, the H21 anchor and patch whitespace checks pass; repaired an existing archive-relative link. Logs: .tools/share-save-{typecheck,tests,rust,desktop-final,android-final}.log. No install, launch, UI automation or manual/visual testing. H21: install APK over existing data and reopen desktop; share text/URL, single/multiple photos and files with notes in cold/warm/repeated states, test instant/review/no-selection, then save a multi-photo transfer with one folder choice, repeat for collision safety, cancel and check individual Save. Expected: content appears once, queued instant delivery remains accurate and bulk saving never prompts per image or overwrites files.
+
+## 2026-11-18 — Desktop Singularity sync and hang investigation
+
+No runtime change. The user reports “Sync needs attention” and an earlier desktop hang. `SingularityPanel.tsx` discards the problem message and uses the same label for authentication, integrity and other sync errors. Account offers Sign out as its only recovery action. If a background refresh receives 400/401, the token helper removes the saved credential while the mounted panel keeps showing the previous account. The panel and sync engine stay active on other pages. In `main.rs`, credential access and SQLite file reads and writes are synchronous Tauri commands. The WebView also runs SQLite queries and exports the entire database for persistence. Either path could stall the app. The saved database file is 112 KiB, which gives little support to file size alone as an explanation.
+
+Verification: 11 focused tests pass across OAuth, desktop sync transport and Singularity mutations. Synthetic Entanglement checks confirmed a missing token and HTTP 401/403 map to authentication, HTTP 302 maps to a generic error, and HTTP 503 maps to offline. A simulated disk write failure blocked the next SQLite flush before it reached disk. The Windows Application log denied access, so the earlier hang and the current live sync error remain unverified. Human check (H12): use tray Quit and reopen without signing out. If the warning persists, sign out and back in with the same Cloudflare account. Expect Up to date, then confirm a test quantum arrives on the other device. If the hang returns, record the time, the last action, and whether the tray still responds. See [status](status.md#blockers-and-open-questions).
+
+## 2026-11-06 — Singularity destination chip
+
+User asked for a fixed Singularity "device" in the Tunnel page's destination chips on desktop and Android, shown only while signed in. Both `SingularityPanel`s now pass a raw-quanta saver to the Tunnel page via `onSaver` while their signed-in runtime is open, and null otherwise. Android `TunnelApp` adds a Sparkles Singularity checkbox chip after the desktop chips; selection persists in `tunnel-singularity-destination`. Desktop `App` replaces the bold phone name on the To line with phone and Singularity chips only while signed in (`tunnel-to-phone`/`tunnel-to-singularity`); signed out, the line is unchanged and the phone is always the destination. Composer sends save trimmed text to Singularity alongside selected devices; Singularity alone is valid; attachments are rejected with a message while Singularity is selected; retries and Singularity's own swipe-to-Tunnel never write to Singularity. Toasts name Singularity; a failed Singularity save keeps the draft. A partial failure followed by a resend can duplicate the Singularity quantum. Updated usage, model, design system and map.
+
+Verification: workspace typechecks and 54 tests/13 files pass. Android ARM64 APK (Gradle 37s) and Windows standalone release (1m 31s) builds pass; the first Windows build hit the running executable's lock, so the agent closed Tunnel under the standing rebuild authorization. Logs: `.tools/singularity-chip-{typecheck,tests,android,desktop}.log`. Not installed or launched by the agent; no visual/device test. Human check H20.
+
+## 2026-11-06 — Restored-phone pairing failure
+
+User's new Pixel 11 Pro XL (Android 17, SDK 37) showed the same-Wi-Fi message when pairing. Read-only checks ruled out the network: phone 192.168.0.27 and PC Ethernet 192.168.0.172 share "Stereophonic<3"; the PC listener on 53177 is reachable from the phone over ADB; Public-profile firewall allow rules exist; desktop `peerId` is null; ACCESS_LOCAL_NETWORK is granted. The app made no TCP attempt and TunnelService was not running. Package manager shows a Full restore on 2026-11-04. Expo's backup rules copy every SharedPreferences file except SecureStore, so `tunnel-native` credentials arrived encrypted with the old phone's Keystore key. `start` → `saveConfig` → `registry()` failed to decrypt, and the JS adapter showed its generic same-Wi-Fi toast.
+
+Changed `LinkStore.registry()`: an AEAD/Base64/bounds/JSON failure now removes the stale registry plus destinations, outbox, inbox and review destination, then returns no pairing. Other Keystore errors still propagate so a valid pairing is never wiped. Updated model and status (H19).
+
+Verification: Android ARM64 release build passes (Gradle 31s, `.tools/restore-fix-apk.log`). No JS change, so no JS tests rerun. User authorized install: `adb install -r` succeeded at 2026-11-06 02:38 with data kept (firstInstallTime unchanged). No app launch or pairing test by the agent. Human check H19: `adb install -r` the APK over existing data, generate a fresh PC QR, scan; expect Connected · local network and `peerId` set. Archived the oldest entry to [November history](history/implementation/2026-11.md#2026-11-01--dusk-review-round-2-follow-up).
+
+## 2026-11-01 — Standard native app commands
+
+- **Changed:** standardized supported `android`, `ios` and `desktop` npm commands. Native build helpers are reused. Duplicate launch aliases were removed. Build-only verification and maintenance/service workflows remain.
+- **Behavior:** standalone mobile builds install without clearing data, open on USB devices and exit. Desktop builds register application-menu launchers, preserve runtime environment and detach. Failed builds never launch stale binaries.
+- **Verification:** The shared launcher checks pass (11 cases). Native compilation and device launches were not rerun.
+
+## 2026-11-01 — Singularity action menus
+
+User reports swipe deletion works poorly in grids and selects three-dot Edit/Delete menus instead. Both Singularity panels now expose those menus for raw quanta, entries and spaces. Reused the unclipped portal/native modal menu; existing Move to space is a submenu with Back. Separate pencil actions and delete swipes are removed. Restored HoldSurface's right-swipe-only delivery, removed the desktop DeleteSwipe helper and its styles, and retained card sizing, shared transactional mutations and confirmation (including deleting a space's entries). Space-menu taps stop propagation on mobile so they do not navigate. Updated design, usage, source map, selected intent and H18. No additional feature selected; work remains uncommitted.
+
+Verification: workspace typechecks and all 54 tests pass. Final Windows standalone release (1m 53s native compilation) and Android ARM64 APK (47s) builds pass. Logs: `.tools/actions-{typecheck,tests,desktop,android}.log`. Source, removal of obsolete gesture paths, 204 documentation targets and patch whitespace reviewed. Both canonical artifacts are rebuilt; no build remains running. No app install/launch, UI automation or visual test. Human H18: open each kind's three-dot menu, edit/save, choose Delete and verify Cancel/Confirm; ensure menus are not clipped, space menu does not navigate, raw Move to space and Android right-swipe Tunnel still work, and pencil/delete swipes are gone. Previous H18 layout/keyboard/feedback and H12/H16/H17 remain pending. Archived the oldest entry to [November history](history/implementation/2026-11.md#2026-11-01--dusk-review-round-2).
+
+## 2026-11-01 — Singularity UI and QoL
+
+Implemented the user's UI round in Windows/Android. Both Singularity panels add pencil actions and edit dialogs for raw quanta, entries and space names, plus left-swipe deletion confirmation. Shared `editSingularity`/`deleteSingularity` read current data inside writes, preserve identity/creation time, update parent timestamps and delete a space with its current entries atomically. Confirmation explicitly names that scope. Existing right-swipe Tunnel delivery remains. Android Back dismisses the keyboard before returning from a space to all spaces. Equal-width outer space slots fix the longer unpaired card shown in the supplied screenshot.
+
+Composers grow to three lines, retain newline entry and scroll longer text; desktop Ctrl+Enter saves. `Motion.tsx` provides desktop swipe observation, focused Delete alternative and mounted exits. Mobile `DuskPrimitives` adds delete swipes and shared motion primitives. Expanded quanta (Singularity and History) animate in/out with reduced-motion handling. Main mobile toast clearance uses measured tab-bar height/keyboard; main feedback lasts 1.8s, Singularity 1.6s and viewer copy 1.4s, with smooth fades. Viewer feedback lives inside its modal. Scroll fades shrink to 10dp native/9px web. Aurora's core/theme contract remains. Updated usage, model, source map, design, roadmap and H18. No future feature/deployment selected; changes are uncommitted.
+
+Verification: all workspace typechecks and 54 tests/13 files pass, including real SQLite edit/delete/cascade/no-resurrection regression tests. Final mobile navigation-only adjustment passes mobile typecheck and Android ARM64 release build (47s). Final Windows standalone release build passes (1m 53s native compilation). Both canonical artifacts are rebuilt; no build remains running. Logs: `.tools/qol-{typecheck,tests,mobile-final-typecheck,android-final,desktop-final}.log`. Initial builds hit filesystem access restrictions; Android passed with the installed cache access. Elevated Windows inspection found the canonical executable still running; closed only that process under the existing rebuild authorization before retrying. Source/diff, all 203 local documentation targets, five new anchor destinations and patch whitespace reviewed; no install, launch, emulator, UI automation or manual/visual test. H18: use rebuilt apps; edit each item kind; cancel then confirm left-swipe deletion; verify space-content deletion and cross-device updates; check space Back, odd grid counts, wrapping to three lines, newline/Ctrl+Enter, toast/nav/keyboard clearance, shorter fades and dialog opening/closing/reduced motion. Existing H12/H16/H17 remain pending. Archived the oldest entry to [November history](history/implementation/2026-11.md#2026-11-01--dusk-fixes-and-polish).
+
 ## 2026-11-01 — Crop polish and workstream closure
 
 Reviewed the user-supplied screenshot (no computer control). Separate translucent mask rectangles met at fractional pixel boundaries, consistent with the visible line. `OcrCrop.tsx` now draws one even-odd SVG mask around the selection. Retake and Reset are adjacent on the right, as 48 dp icon buttons: Camera for a new photo, Scan’s four-corner frame for full-image reset. Accessible names/hints, disabled/pressed feedback, Aurora tokens and Continue remain. Updated design, usage, selected scope and status. User approves committing/pushing all accumulated work and closing this workstream; final mask/icon device appearance remains unconfirmed under H17.
@@ -25,66 +76,3 @@ Implemented the user-selected Android Tunnel row with four equal 60 dp icon butt
 The native TunnelLink module exposes cache-only photo recognition using bundled ML Kit Latin-script text recognition 16.0.1; `connection.ts` bridges it. OCR appends recognized text while preserving whitespace and the current note/photos; empty results and the combined UTF-8 size limit reject without replacing the draft. `camera-draft.ts` and three regression tests cover empty recognition, existing notes, multiline/Unicode text and exact UTF-8 boundaries. Updated camera permission copy, usage, design extension, data lifecycle, map, selected roadmap and status H16. Archived the oldest log entry to [October history](history/implementation/2026-10.md#2026-10-31--dusk-mock-handoff).
 
 Verification: mobile typecheck, 48 tests in 11 files and native Android ARM64 standalone release build pass (Gradle 1m 13s); APK archive inspection confirms bundled text-model assets. Initial sandbox build could not access the Gradle cache; the authorized build retry succeeded. Logs: `.tools/camera-{typecheck,tests,android}.log`. Reviewed source changes, new documentation routes and whitespace. APK: `apps/mobile/android/app/build/outputs/apk/release/app-release.apk`. No install, launch, UI automation, camera or visual test. Human next: install over existing data and run H16 (OCR append/no-text, photo capture, permission/cancel/background, limits, draft persistence, paired send, all rail modes and Attach/Paste/pairing regression). Desktop/iOS OCR is unimplemented; no further scope selected.
-
-## 2026-11-01 — Desktop grid and settings polish
-
-- Scrollbars are hidden globally (`scrollbar-width: none` and WebKit rules). The History `thin` scrollbar is removed.
-- History grid: download-all for photo stacks moved into `history-item-actions` (`AttachmentHistory` `inlineDownload={false}`, shared `saveAllPhotos`). Card rows are `1fr auto` and attachments use `safe center`, so tall tiles grow the card instead of overflowing the meta line. Grid file-tile art is 64px. Tile focus rings are inset. Stack previews are 210×200, with 138×170 prints.
-- Settings: the dusk `.page-heading` starts at the left. The base `space-between` had pushed sub-page titles to the right. `workspace-settings` caps the heading and content at 880px, centered.
-
-Verification: desktop typecheck and `vite build` pass. No native build, launch or visual test.
-
-## 2026-11-01 — Phone dynamic grid
-
-- The user confirmed the lag, fade and selector fixes work.
-- Added a phone version of the desktop dynamic grid. `apps/mobile/src/layout.ts` has `pairRows` (pairs consecutive compact items and keeps order) and `compactQuanta` (photo-only quanta).
-- History's `FadeList` now renders rows. Paired photo cards are half width with equal height, have no "N photos" label, and keep their header and status on one line. Singularity spaces pair two per row. Singularity quanta are text, so they stay full width.
-- Tests: new `tests/mobile-layout.test.ts`.
-
-Verification: mobile typecheck and 45 tests pass. No build, launch or visual test.
-
-## 2026-11-01 — History filter lag and Singularity switch
-
-- The user confirmed tab-switch lag improved after the composer animation fix, but some remains. History's Received/Sent/All filter was still slow.
-- Cause: History mounted every card (up to 200) in one ScrollView. Each card has SVG icons and photo stacks with hardware layers, so each filter change or tab switch remounted them all.
-- Fix: History is now a virtualized `FadeList` (FlatList that shares `FadeScroll`'s edge logic through `useFadeEdges` in `DuskPrimitives.tsx`). Filtering is memoized and uses `useDeferredValue`, so the selected segment updates first.
-- Phone Singularity's Quanta/Spaces buttons are now History's segmented control.
-
-Verification: mobile typecheck and 42 tests pass. Prettier ran on the three mobile files. No build, launch or visual test.
-
-## 2026-11-01 — Dusk review round 2 follow-up
-
-- Android fades: React Native's `fadingEdgeLength` uses a fixed strength (`ReactScrollView.getTopFadingEdgeStrength`), so edges faded even at scroll position 0. That cut the device pills and the first History card. The new `FadeScroll` (`DuskPrimitives.tsx`) sets each edge to 16dp only while content lies past it. It replaces every ScrollView in `TunnelApp.tsx` and `SingularityPanel.tsx`.
-- Under-mode Tunnel button: back to the shared rounded-rectangle radius. The pill was an unrequested match to the rail.
-- Tap latency (suspected, not confirmed): the composer built new native-driven `Animated.multiply`/`add` nodes on every render of `TunnelApp`. They are now built once.
-- Windows "localhost refused": the release exe embeds the frontend (asset keys are present; the debug exe has none). The Start Menu `Tunnel.lnk` targets `target/debug/tunnel-desktop.exe`, a dev build that loads `localhost:1427`. Retargeting it was denied to the agent, so the user must retarget it.
-
-Verification: mobile typecheck passes. No build, launch or visual test.
-
-## 2026-11-01 — Windows release build command
-
-No runtime change. Confirmed root `npm run build` dispatches the Windows native release with `--no-bundle`, replacing `target/release/tunnel-desktop.exe`. Explained that Windows Search needs a Start Menu shortcut pointing at that stable executable; subsequent builds update the same target. Quit Tunnel from its tray before rebuilding to release the executable lock. No build or app launch performed; no tests apply to this command lookup. Human check: build, then launch through the shortcut; expect the latest local source. Existing H12–H15 remain pending; no new product scope selected.
-
-## 2026-11-01 — Dusk review round 2
-
-Fixed the user's second Dusk review list:
-- Android: taller tab bar; shorter fading edges; fixed History controls; mint Under-mode Tunnel button; redesigned horizontal rail (round thumb, centered label, no dots, eased motion).
-- Android send animation: the user's video showed the draft lingering at 10% opacity, then the empty state snapping in. Now the composer fades fully (700ms, ease in-out) and the next state eases in (420ms); failure eases back.
-- Desktop: fixed History and Singularity controls with only the list scrolling; dark file tiles; status dot plus small arrow at the bottom-left of History cards; larger grid photo previews; photos take one slot (`apps/desktop/src/layout.ts`); spaces cards align top-left; 14px search text.
-- Desktop viewer loading (`src-tauri/src/server.rs`, `App.tsx`): full previews have their own 2-permit queue instead of waiting behind thumbnails; originals up to 12 MiB in common formats pass through without re-encoding; opaque images encode as JPEG instead of PNG; thumbnails are 640px; failures show a message and fall back to the thumbnail; neighbors preload.
-
-Updated [Dusk handoff](design/dusk-handoff.md) and status (H15). Verification: 42 tests, desktop and mobile typechecks, desktop `vite build` and `cargo check` pass. Logs: `.tools/dusk-fix2-{test,vite,cargo}.log`. No launch or visual testing. Human next: rebuild both apps and run H15.
-
-## 2026-11-01 — Dusk fixes and polish
-
-Fixed the user's Dusk review list on Windows and Android:
-- Phone nav: no selection block; the selected tab is bold and mint. The tab bar color runs under the gesture bar.
-- Photo viewer on both platforms: fits the photo and uses most of the viewport (desktop loads a new 2400px `preview_attachment` `full` preview). The band order is index, arrows, copy. No X; dismiss by clicking outside, Escape or Back. Adds a close animation. Copy shows a quick toast (Android `ToastAndroid`) instead of in-print text.
-- Composer photo stacks are larger, and much larger when the draft is only photos. A quanta with one photo gets direct Copy instead of download-all.
-- Singularity: the phone swipe now drags the card over a mint Tunnel layer and animates the send. The search field matches the Quanta/Spaces control height on both platforms.
-- Settings: the last phone row has no separator. Desktop Linked devices is regridded (name across the top, pairing and guide as equal cards). Phone devices spacing is adjusted.
-- Android sharpness: suspected causes were the rail clipping (`overflow: hidden` on a rounded border) and the −0.5° front-print tilt. Removed both, added hardware layers on rotated prints and capped the rail burst at 1.5× so it stays inside the rail.
-- Scroll areas fade at the edges: desktop scroll-driven masks; Android `fadingEdgeLength`.
-- Desktop History and Singularity use a dense auto-fill grid. Slots are sized by `apps/desktop/src/layout.ts`; the Tunnel page is unchanged. The viewer modal covers the Android navigation bar.
-
-Updated [Dusk handoff](design/dusk-handoff.md) and status (H14). Verification: 42 tests in nine files, desktop and mobile typechecks, desktop `vite build` (the fade and grid rules are present in the bundle) and `cargo check` pass. Logs: `.tools/dusk-fix-{test,vite,cargo-check}.log`. Native release builds were not rerun. No launch, install or visual testing. Human next: rebuild both apps and run H14.
