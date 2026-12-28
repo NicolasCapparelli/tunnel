@@ -180,4 +180,44 @@ describe("Sidebar drag-and-drop hit testing + SQLite execution", () => {
     );
     expect(reordered.map((g) => g.name)).toEqual(["Work", "Information"]);
   });
+
+  it("drops a dragged section between whole sections, never inside one", async () => {
+    const { project } = await createProject(db, { name: "Alpha" });
+    const group = (id: string, top: number, bottom: number): SidebarDropRect => ({
+      kind: "group",
+      groupId: id,
+      groupName: id.toUpperCase(),
+      top,
+      bottom,
+    });
+    const rects: SidebarDropRect[] = [
+      { kind: "ungrouped", top: 0, bottom: 30 },
+      { kind: "project", project, top: 30, bottom: 70 },
+      group("a", 70, 100),
+      { kind: "project", project, top: 100, bottom: 200 },
+      group("b", 200, 230),
+      group("b", 230, 260), // its empty drop box
+      group("c", 260, 290),
+    ];
+    const drop = (groupId: string, pointerY: number) => {
+      const found = resolveSidebarDrop({
+        pointerY,
+        dragging: { kind: "group", groupId },
+        rects,
+        allProjects: [project],
+      });
+      return found?.kind === "reorder-group"
+        ? `${found.position} ${found.targetGroupId}`
+        : found;
+    };
+    // Over the projects of A: the upper half lands above it, the lower half below it.
+    expect(drop("c", 110)).toBe("before a");
+    expect(drop("c", 180)).toBe("before b");
+    // Anywhere above the first section or past the last one still counts.
+    expect(drop("c", 5)).toBe("before a");
+    expect(drop("a", 400)).toBe("after c");
+    // Where it already is.
+    expect(drop("a", 150)).toBeNull();
+    expect(drop("b", 180)).toBeNull();
+  });
 });

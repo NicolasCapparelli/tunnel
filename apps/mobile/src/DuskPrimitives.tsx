@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  memo,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type ReactNode,
+  type Ref,
+} from "react";
 import {
   AccessibilityInfo,
   Animated,
@@ -186,21 +194,28 @@ export async function copyPhoto(photo: Attachment) {
   await Clipboard.setImageAsync(base64);
 }
 
-export function DotField({
-  trigger,
+/** The dot matrix repeats every so many points. */
+export const DOT_PITCH = 18;
+
+export interface DotFieldHandle {
+  /** Sends light across the page. */
+  sweep: () => void;
+}
+
+export const DotField = memo(function DotField({
+  ref,
   ink,
   accent,
 }: {
-  trigger: number | string;
+  ref?: Ref<DotFieldHandle>;
   ink: string;
   accent: string;
 }) {
   const sweep = useRef(new Animated.Value(0)).current;
   const [height, setHeight] = useState(700);
-  useEffect(() => {
-    let live = true;
+  const run = () =>
     void AccessibilityInfo.isReduceMotionEnabled().then((reduced) => {
-      if (!live || reduced) return;
+      if (reduced) return;
       sweep.setValue(0);
       Animated.timing(sweep, {
         toValue: 1,
@@ -208,11 +223,11 @@ export function DotField({
         useNativeDriver: true,
       }).start();
     });
-    return () => {
-      live = false;
-      sweep.stopAnimation();
-    };
-  }, [trigger]);
+  useImperativeHandle(ref, () => ({ sweep: run }), []);
+  useEffect(() => {
+    run();
+    return () => sweep.stopAnimation();
+  }, []);
   return (
     <View
       pointerEvents="none"
@@ -223,16 +238,17 @@ export function DotField({
         <Defs>
           <Pattern
             id="dots"
-            width={18}
-            height={18}
+            width={DOT_PITCH}
+            height={DOT_PITCH}
             patternUnits="userSpaceOnUse"
           >
-            <Circle cx={9} cy={9} r={1} fill={ink} opacity={0.28} />
+            <Circle cx={DOT_PITCH / 2} cy={DOT_PITCH / 2} r={1} fill={ink} opacity={0.28} />
           </Pattern>
         </Defs>
         <Rect width="100%" height="100%" fill="url(#dots)" />
       </Svg>
       <Animated.View
+        renderToHardwareTextureAndroid
         style={{
           position: "absolute",
           left: 0,
@@ -265,7 +281,7 @@ export function DotField({
       </Animated.View>
     </View>
   );
-}
+});
 
 export function PhotoStack({
   photos,

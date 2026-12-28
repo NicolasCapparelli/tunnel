@@ -4,7 +4,6 @@ import * as SecureStore from "expo-secure-store";
 import * as Crypto from "expo-crypto";
 import {
   validQuanta,
-  parsePairing,
   type Credentials,
   type Transfer,
   MAX_HISTORY,
@@ -12,7 +11,32 @@ import {
   type Attachment,
 } from "@quanta/shared";
 import { restoreDesktops, destinationIds } from "@quanta/shared/devices";
+import type { RoutingPill } from "@quanta/shared/routing";
 import { restoreTheme } from "@quanta/shared/theme";
+
+/** An unsent quanta. Each surface (home, Singularity, a project) keeps its own. */
+export interface QuantaDraft {
+  text: string;
+  pills: RoutingPill[];
+  attachments: Attachment[];
+}
+
+function restoreDrafts(value: unknown): Record<string, QuantaDraft> {
+  const drafts: Record<string, QuantaDraft> = {};
+  if (!value || typeof value !== "object") return drafts;
+  for (const [key, raw] of Object.entries(value as Record<string, Partial<QuantaDraft>>)) {
+    if (typeof raw?.text !== "string" || !Array.isArray(raw.pills)) continue;
+    let attachments: Attachment[] = [];
+    try {
+      validateAttachments(raw.attachments ?? []);
+      attachments = raw.attachments ?? [];
+    } catch {
+      /* Keep the words even when a file can't be restored. */
+    }
+    drafts[key] = { text: raw.text, pills: raw.pills, attachments };
+  }
+  return drafts;
+}
 let queue = Promise.resolve();
 export function saveLocal(key: string, value: unknown) {
   const write = queue
@@ -46,6 +70,7 @@ export async function load() {
       "tunnel-under-control",
       "tunnel-destinations",
       "tunnel-singularity-destination",
+      "quanta-drafts",
     ]),
     Promise.all([
       SecureStore.getItemAsync("tunnel-links"),
@@ -110,6 +135,7 @@ export async function load() {
     seen,
     draft:
       typeof parse("tunnel-draft") === "string" ? parse("tunnel-draft") : "",
+    quantaDrafts: restoreDrafts(parse("quanta-drafts")),
     deviceId,
     deviceName:
       typeof parse("tunnel-device-name") === "string"

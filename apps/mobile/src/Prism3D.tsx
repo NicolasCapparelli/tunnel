@@ -1,90 +1,26 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { AccessibilityInfo, PanResponder, StyleSheet, View } from "react-native";
-import Svg, { Circle, Line, Polygon } from "react-native-svg";
-import { useAuroraTokens, nativeColor } from "@aurora/react-native";
-
-type Vec3 = [number, number, number];
-
-// Sleek elongated low-poly crystal prism (longer faceted center belt: 14 verts, 24 faces)
-function buildPrismMesh(): { verts: Vec3[]; faces: [number, number, number][] } {
-  const verts: Vec3[] = [];
-  const faces: [number, number, number][] = [];
-  const sides = 6;
-  const rUpper = 0.62;
-  const rLower = 0.62;
-  const yTop = 1.56;
-  const yUpper = 0.68;
-  const yLower = -0.68;
-  const yBottom = -1.56;
-
-  verts.push([0, yTop, 0]);
-  verts.push([0, yBottom, 0]);
-
-  for (let i = 0; i < sides; i++) {
-    const a = (i / sides) * Math.PI * 2;
-    verts.push([Math.cos(a) * rUpper, yUpper, Math.sin(a) * rUpper]);
-  }
-  for (let i = 0; i < sides; i++) {
-    const a = ((i + 0.5) / sides) * Math.PI * 2;
-    verts.push([Math.cos(a) * rLower, yLower, Math.sin(a) * rLower]);
-  }
-
-  for (let i = 0; i < sides; i++) {
-    const u0 = 2 + i;
-    const u1 = 2 + ((i + 1) % sides);
-    const l0 = 8 + i;
-    const l1 = 8 + ((i + 1) % sides);
-    faces.push([0, u1, u0]);
-    faces.push([u0, u1, l0]);
-    faces.push([u1, l1, l0]);
-    faces.push([1, l0, l1]);
-  }
-
-  return { verts, faces };
-}
-
-function parseHex(hex: string): [number, number, number] {
-  const clean = hex.replace("#", "");
-  if (clean.length === 6) {
-    return [
-      parseInt(clean.slice(0, 2), 16),
-      parseInt(clean.slice(2, 4), 16),
-      parseInt(clean.slice(4, 6), 16),
-    ];
-  }
-  return [111, 224, 194];
-}
-
-function mixRgb(
-  a: [number, number, number],
-  b: [number, number, number],
-  t: number,
-  alpha = 1,
-): string {
-  const k = Math.max(0, Math.min(1, t));
-  const r = Math.round(a[0] + (b[0] - a[0]) * k);
-  const g = Math.round(a[1] + (b[1] - a[1]) * k);
-  const bl = Math.round(a[2] + (b[2] - a[2]) * k);
-  return alpha < 1
-    ? `rgba(${r},${g},${bl},${alpha.toFixed(2)})`
-    : `rgb(${r},${g},${bl})`;
-}
-
-interface Shard {
-  da: number;
-  speed: number;
-  size: number;
-  color: string;
-  phase: number;
-}
-
-interface LaunchState {
-  active: boolean;
-  angle: number;
-  progress: number;
-  absorbed: boolean;
-  shards: Shard[];
-}
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AccessibilityInfo,
+  Animated,
+  Easing,
+  Image,
+  PanResponder,
+  PixelRatio,
+  StyleSheet,
+  View,
+} from "react-native";
+import { GLView, type ExpoWebGLRenderingContext } from "expo-gl";
+import { useAuroraVariant } from "@aurora/react-native";
+import {
+  createPrismRenderer,
+  PRISM_STAGE,
+  PrismMotion,
+  toRgb,
+  type PrismPalette,
+} from "@quanta/shared/prism";
+import type { AppIconId } from "@quanta/shared/quanta";
+import { getMobileAppIconSource } from "./app-icons";
+import { useColors } from "./colors";
 
 export interface PrismTypingEvent {
   seq: number;
@@ -95,448 +31,173 @@ interface Prism3DProps {
   typingEvent: PrismTypingEvent;
   launchPulse: number;
   size?: number;
+  /** Stops redrawing while something covers the prism. */
+  paused?: boolean;
+  /** Stands in on a phone that can't draw the prism. */
+  appIcon?: AppIconId;
 }
 
-const PRISM_RAYS = [
-  { offset: -0.2, color: "#6fe0c2", speed: 0.92 },
-  { offset: 0, color: "#63b8e8", speed: 1.08 },
-  { offset: 0.2, color: "#f0c67a", speed: 0.86 },
-];
+/** Drawn once at this size and scaled from there, so the keyboard never resizes the GL surface. */
+const DRAWN = 220;
+/**
+ * Drawn at two pixels a point and enlarged from there. Glass has no detail finer than that, and it
+ * saves about half the pixels on a dense screen, for whatever else is moving.
+ */
+const DETAIL = Math.min(1, 2 / PixelRatio.get());
+/** At rest it only drifts, and 60 frames a second is plenty even on a 120 Hz screen. */
+const RESTING_FRAME_MS = 14;
 
-export default function Prism3D({
+/** The glass prism. Its frames go straight to the GPU, without rendering React. */
+export default memo(function Prism3D({
   typingEvent,
   launchPulse,
-  size = 216,
+  size = DRAWN,
+  paused = false,
+  appIcon,
 }: Prism3DProps) {
-  const tokens = useAuroraTokens();
-  const primaryHex = nativeColor(tokens.primary);
-  const surfaceHex = nativeColor(tokens.surfaceContainer);
-  const deepHex = nativeColor(tokens.surfaceContainerHighest);
-  const inkHex = nativeColor(tokens.onSurface);
-
-  const mesh = useMemo(() => buildPrismMesh(), []);
+  const c = useColors();
+  const dark = useAuroraVariant().appearance === "dark";
   const [reducedMotion, setReducedMotion] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const motion = useRef(new PrismMotion()).current;
+  const drawRef = useRef<(() => void) | null>(null);
+  const shown = useRef(new Animated.Value(0)).current;
+  const scale = useRef(new Animated.Value(size / DRAWN / DETAIL)).current;
 
-  const rotRef = useRef({
-    y: 0.4,
-    x: 0.24,
-    z: 0.06,
-    velY: 0.0085,
-    velX: 0,
-    scale: 1,
-    flash: 0,
-    dragging: false,
-    lastDx: 0,
-    lastDy: 0,
-  });
+  const palette = useRef<PrismPalette>(null!);
+  palette.current = useMemo(
+    () => ({
+      primary: toRgb(c.primary, [0.16, 0.4, 0.34]),
+      ink: toRgb(c.ink, [0.18, 0.25, 0.23]),
+      dark,
+    }),
+    [c.primary, c.ink, dark],
+  );
 
-  const launchRef = useRef<LaunchState>({
-    active: false,
-    angle: -Math.PI / 2,
-    progress: 0,
-    absorbed: false,
-    shards: [],
-  });
-  const [, setFrame] = useState(0);
+  const onContextCreate = (gl: ExpoWebGLRenderingContext) => {
+    try {
+      const render = createPrismRenderer(gl);
+      drawRef.current = () => {
+        render(motion, palette.current, gl.drawingBufferWidth, gl.drawingBufferHeight);
+        gl.endFrameEXP();
+      };
+      drawRef.current();
+      Animated.timing(shown, { toValue: 1, duration: 220, useNativeDriver: true }).start();
+    } catch (e) {
+      console.warn("The prism can't be drawn here.", e);
+      drawRef.current = null;
+      setFailed(true);
+    }
+  };
 
   useEffect(() => {
     void AccessibilityInfo.isReduceMotionEnabled().then(setReducedMotion);
+    const sub = AccessibilityInfo.addEventListener("reduceMotionChanged", setReducedMotion);
+    return () => sub.remove();
   }, []);
 
-  const prevSeq = useRef(typingEvent.seq);
   useEffect(() => {
-    if (typingEvent.seq !== prevSeq.current) {
-      prevSeq.current = typingEvent.seq;
-      const r = rotRef.current;
-      if (typingEvent.dir > 0) {
-        r.velY = Math.min(0.26, Math.max(r.velY, 0.02) + 0.055);
-      } else {
-        r.velY = Math.max(-0.26, Math.min(r.velY, -0.02) - 0.065);
-      }
-    }
-  }, [typingEvent.seq, typingEvent.dir]);
+    Animated.timing(scale, {
+      toValue: size / DRAWN / DETAIL,
+      duration: reducedMotion ? 0 : 240,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  }, [size]);
 
-  const prevLaunch = useRef(launchPulse);
+  const seenKey = useRef(typingEvent.seq);
   useEffect(() => {
-    if (launchPulse !== prevLaunch.current) {
-      prevLaunch.current = launchPulse;
-      const angle = -Math.PI * (0.14 + Math.random() * 0.72);
-      const shardColors = ["#6fe0c2", "#63b8e8", "#f0c67a", "#cbd8e3"];
-      launchRef.current = {
-        active: true,
-        angle,
-        progress: 0,
-        absorbed: false,
-        shards: Array.from({ length: 12 }, (_, idx) => ({
-          da: (idx - 5.5) * 0.14 + (Math.random() - 0.5) * 0.22,
-          speed: 0.48 + Math.random() * 0.72,
-          size: 2.0 + Math.random() * 2.5,
-          color: shardColors[idx % shardColors.length],
-          phase: Math.random() * Math.PI * 2,
-        })),
-      };
-      rotRef.current.velY = Math.min(
-        0.22,
-        Math.max(rotRef.current.velY, 0.05) + 0.08,
-      );
-      rotRef.current.scale = 0.95;
-    }
+    if (typingEvent.seq === seenKey.current) return;
+    seenKey.current = typingEvent.seq;
+    motion.nudge(typingEvent.dir);
+  }, [typingEvent]);
+
+  const seenLaunch = useRef(launchPulse);
+  useEffect(() => {
+    if (launchPulse === seenLaunch.current) return;
+    seenLaunch.current = launchPulse;
+    if (!reducedMotion) motion.fire();
   }, [launchPulse]);
 
-  const panResponder = useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => true,
-        onMoveShouldSetPanResponder: (_, gs) =>
-          Math.abs(gs.dx) > 2 || Math.abs(gs.dy) > 2,
-        onPanResponderGrant: () => {
-          const r = rotRef.current;
-          r.dragging = true;
-          r.lastDx = 0;
-          r.lastDy = 0;
-          r.velY = 0;
-          r.velX = 0;
-          r.scale = 1.05;
-        },
-        onPanResponderMove: (_, gs) => {
-          const r = rotRef.current;
-          const ddx = gs.dx - r.lastDx;
-          const ddy = gs.dy - r.lastDy;
-          r.lastDx = gs.dx;
-          r.lastDy = gs.dy;
-          const stepY = ddx * 0.015;
-          const stepX = -ddy * 0.013;
-          r.y += stepY;
-          r.x = Math.max(-1.25, Math.min(1.25, r.x + stepX));
-          r.velY = Math.max(-0.36, Math.min(0.36, stepY * 0.92));
-          r.velX = Math.max(-0.24, Math.min(0.24, stepX * 0.85));
-          setFrame((f) => (f + 1) & 0xffff);
-        },
-        onPanResponderRelease: (_, gs) => {
-          const r = rotRef.current;
-          r.dragging = false;
-          const flingY = gs.vx * 0.18;
-          const flingX = -gs.vy * 0.14;
-          if (Math.abs(flingY) > Math.abs(r.velY)) {
-            r.velY = Math.max(-0.38, Math.min(0.38, flingY));
-          }
-          if (Math.abs(flingX) > Math.abs(r.velX)) {
-            r.velX = Math.max(-0.24, Math.min(0.24, flingX));
-          }
-        },
-        onPanResponderTerminate: () => {
-          rotRef.current.dragging = false;
-        },
-      }),
-    [],
-  );
-
   useEffect(() => {
-    if (reducedMotion) return;
-    let raf = 0;
-    let last = Date.now();
-    const tick = () => {
-      const now = Date.now();
-      const dt = Math.min(48, Math.max(8, now - last)) / 16.667;
+    if (paused || failed) return;
+    if (reducedMotion) {
+      drawRef.current?.();
+      return;
+    }
+    let last = performance.now();
+    let frame = requestAnimationFrame(function tick() {
+      frame = requestAnimationFrame(tick);
+      const now = performance.now();
+      if (motion.resting && now - last < RESTING_FRAME_MS) return;
+      motion.step(now - last);
       last = now;
+      drawRef.current?.();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [reducedMotion, paused, failed]);
 
-      const r = rotRef.current;
-      if (!r.dragging) {
-        r.y += r.velY * dt;
-        r.x += r.velX * dt;
-        const targetX = 0.24 + Math.sin(r.y * 0.42) * 0.12;
-        r.x = targetX + (r.x - targetX) * Math.pow(0.96, dt);
-        r.velX *= Math.pow(0.92, dt);
-        r.z = Math.cos(r.y * 0.31) * 0.08;
-        const idle = 0.0085;
-        r.velY = idle + (r.velY - idle) * Math.pow(0.96, dt);
-        r.scale = 1 + (r.scale - 1) * Math.pow(0.84, dt);
-        r.flash *= Math.pow(0.86, dt);
-        if (r.flash < 0.01) r.flash = 0;
-      }
+  // Still, but never in the wrong colours.
+  useEffect(() => {
+    if (reducedMotion || paused) drawRef.current?.();
+  }, [c.primary, c.ink, dark]);
 
-      const l = launchRef.current;
-      if (l.active) {
-        l.progress += 0.024 * dt;
-        if (!l.absorbed && l.progress >= 0.34) {
-          l.absorbed = true;
-          r.velY = Math.min(0.36, Math.max(r.velY, 0.12) + 0.18);
-          r.velX = (Math.random() - 0.5) * 0.11;
-          r.scale = 1.14;
-          r.flash = 0.75;
-        }
-        if (l.progress >= 1) {
-          l.active = false;
-          l.progress = 0;
-          l.absorbed = false;
-        }
-      }
+  const still = useRef(false);
+  still.current = reducedMotion;
+  const responder = useMemo(() => {
+    let lastDx = 0;
+    let lastDy = 0;
+    return PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 2 || Math.abs(g.dy) > 2,
+      onPanResponderGrant: () => {
+        lastDx = 0;
+        lastDy = 0;
+        motion.grab();
+      },
+      onPanResponderMove: (_, g) => {
+        motion.drag(g.dx - lastDx, g.dy - lastDy);
+        lastDx = g.dx;
+        lastDy = g.dy;
+        if (still.current) drawRef.current?.();
+      },
+      onPanResponderRelease: () => motion.release(),
+      onPanResponderTerminate: () => motion.release(),
+    });
+  }, []);
 
-      setFrame((f) => (f + 1) & 0xffff);
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [reducedMotion]);
-
-  const primaryRgb = useMemo(() => parseHex(primaryHex), [primaryHex]);
-  const surfaceRgb = useMemo(() => parseHex(surfaceHex), [surfaceHex]);
-  const deepRgb = useMemo(() => parseHex(deepHex), [deepHex]);
-  const inkRgb = useMemo(() => parseHex(inkHex), [inkHex]);
-
-  const { y: ry, x: rx, z: rz, scale, flash } = rotRef.current;
-  const cx = size / 2;
-  const cy = size / 2;
-  const fov = size * 1.48;
-  const camZ = 4.85;
-
-  const cosY = Math.cos(ry),
-    sinY = Math.sin(ry);
-  const cosX = Math.cos(rx),
-    sinX = Math.sin(rx);
-  const cosZ = Math.cos(rz),
-    sinZ = Math.sin(rz);
-
-  const transformed: Vec3[] = mesh.verts.map(([vx, vy, vz]) => {
-    const x1 = vx * cosY - vz * sinY;
-    const z1 = vx * sinY + vz * cosY;
-    const y2 = vy * cosX - z1 * sinX;
-    const z2 = vy * sinX + z1 * cosX;
-    const x3 = x1 * cosZ - y2 * sinZ;
-    const y3 = x1 * sinZ + y2 * cosZ;
-    return [x3 * scale, y3 * scale, z2 * scale];
-  });
-
-  const projected = transformed.map(([x, y, z]) => {
-    const p = fov / (camZ - z);
-    return { x: cx + x * p, y: cy - y * p, z };
-  });
-
-  const light: Vec3 = [-0.45, 0.72, 0.53];
-  const lLen = Math.hypot(light[0], light[1], light[2]);
-  const lx = light[0] / lLen,
-    ly = light[1] / lLen,
-    lz = light[2] / lLen;
-
-  const renderedFaces = mesh.faces
-    .map(([i0, i1, i2], idx) => {
-      const v0 = transformed[i0];
-      const v1 = transformed[i1];
-      const v2 = transformed[i2];
-      const e1x = v1[0] - v0[0],
-        e1y = v1[1] - v0[1],
-        e1z = v1[2] - v0[2];
-      const e2x = v2[0] - v0[0],
-        e2y = v2[1] - v0[1],
-        e2z = v2[2] - v0[2];
-      const nx = e1y * e2z - e1z * e2y;
-      const ny = e1z * e2x - e1x * e2z;
-      const nz = e1x * e2y - e1y * e2x;
-      const nLen = Math.hypot(nx, ny, nz) || 1;
-      const ux = nx / nLen,
-        uy = ny / nLen,
-        uz = nz / nLen;
-      if (uz <= -0.08) return null;
-
-      // Refined matte frosted-mineral Dusk shading (soft diffuse, no glossy glare)
-      const diff = Math.max(0, ux * lx + uy * ly + uz * lz);
-      const rim = Math.pow(1 - Math.max(0, uz), 2.2) * 0.16;
-      const avgZ = (v0[2] + v1[2] + v2[2]) / 3;
-
-      const tone = Math.min(0.88, 0.16 + diff * 0.44 + rim + flash * 0.24);
-      const bodyRgb = idx % 2 === 0 ? deepRgb : surfaceRgb;
-      const fill = mixRgb(bodyRgb, primaryRgb, tone * 0.52, 0.94);
-      const stroke = mixRgb(
-        surfaceRgb,
-        primaryRgb,
-        Math.min(0.72, 0.34 + diff * 0.22 + flash * 0.28),
-        0.48,
-      );
-
-      const p0 = projected[i0];
-      const p1 = projected[i1];
-      const p2 = projected[i2];
-      return {
-        idx,
-        avgZ,
-        points: `${p0.x.toFixed(1)},${p0.y.toFixed(1)} ${p1.x.toFixed(1)},${p1.y.toFixed(1)} ${p2.x.toFixed(1)},${p2.y.toFixed(1)}`,
-        fill,
-        stroke,
-      };
-    })
-    .filter((f): f is NonNullable<typeof f> => f !== null)
-    .sort((a, b) => a.avgZ - b.avgZ);
-
-  const launch = launchRef.current;
-  const INTAKE_END = 0.34;
-  const intakePhase = launch.active && launch.progress < INTAKE_END;
-  const intakeT = Math.min(1, launch.progress / INTAKE_END);
-  const intakeEased = 1 - Math.pow(1 - intakeT, 2.2);
-  const intakeStartY = size + 40;
-  const intakeY = intakeStartY + (cy - intakeStartY) * intakeEased;
-  const intakeTailY = Math.min(intakeStartY, intakeY + 32 * (1 - intakeT * 0.4));
-  const intakeAlpha =
-    Math.min(1, intakeT * 2.5) *
-    (1 - Math.max(0, (intakeT - 0.85) / 0.15) * 0.35);
-
-  const shootPhase = launch.active && launch.progress >= INTAKE_END;
-  const shootT = shootPhase
-    ? Math.min(1, (launch.progress - INTAKE_END) / (1 - INTAKE_END))
-    : 0;
-  const eased = 1 - Math.pow(1 - shootT, 3);
-  const ring2Eased =
-    1 - Math.pow(1 - Math.max(0, (shootT - 0.1) / 0.9), 2.4);
-  const travel = size * 0.7 * eased;
-  const tailStart = Math.max(0, travel - 50 * (1 - shootT * 0.55));
-  const qx = cx + Math.cos(launch.angle) * travel;
-  const qy = cy + Math.sin(launch.angle) * travel;
-  const tx = cx + Math.cos(launch.angle) * tailStart;
-  const ty = cy + Math.sin(launch.angle) * tailStart;
-  const launchAlpha = Math.max(0, 1 - shootT * 1.08);
-
+  const stage = DRAWN * PRISM_STAGE * DETAIL;
   return (
     <View
       style={[styles.wrap, { width: size, height: size }]}
-      {...panResponder.panHandlers}
+      {...responder.panHandlers}
+      hitSlop={size * 0.1}
       accessibilityLabel="Interactive 3D Prism"
       accessibilityHint="Drag to spin the prism"
     >
-      <Svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-        {shootPhase && (
-          <>
-            <Circle
-              cx={cx}
-              cy={cy}
-              r={18 + eased * (size * 0.5)}
-              fill="none"
-              stroke={primaryHex}
-              strokeWidth={1.8 * launchAlpha}
-              strokeOpacity={launchAlpha * 0.55}
-            />
-            <Circle
-              cx={cx}
-              cy={cy}
-              r={12 + ring2Eased * (size * 0.4)}
-              fill="none"
-              stroke={inkHex}
-              strokeWidth={1.1}
-              strokeOpacity={launchAlpha * 0.28}
-            />
-          </>
-        )}
-
-        {intakePhase && (
-          <>
-            <Line
-              x1={cx}
-              y1={intakeTailY}
-              x2={cx}
-              y2={intakeY}
-              stroke={primaryHex}
-              strokeWidth={3.0}
-              strokeLinecap="round"
-              strokeOpacity={intakeAlpha * 0.85}
-            />
-            <Circle
-              cx={cx}
-              cy={intakeY}
-              r={10.5 * (1 - intakeT * 0.25)}
-              fill={primaryHex}
-              fillOpacity={intakeAlpha * 0.3}
-            />
-            <Circle
-              cx={cx}
-              cy={intakeY}
-              r={5 * (1 - intakeT * 0.2)}
-              fill={inkHex}
-              fillOpacity={intakeAlpha * 0.95}
-            />
-          </>
-        )}
-
-        {renderedFaces.map((f) => (
-          <Polygon
-            key={f.idx}
-            points={f.points}
-            fill={f.fill}
-            stroke={f.stroke}
-            strokeWidth={0.85}
-            strokeLinejoin="round"
-          />
-        ))}
-
-        {shootPhase && (
-          <>
-            {PRISM_RAYS.map((ray, rIdx) => {
-              const rAngle = launch.angle + ray.offset;
-              const rDist = travel * ray.speed;
-              const rTail = Math.max(0, rDist - 38 * (1 - shootT * 0.5));
-              return (
-                <Line
-                  key={`ray-${rIdx}`}
-                  x1={cx + Math.cos(rAngle) * rTail}
-                  y1={cy + Math.sin(rAngle) * rTail}
-                  x2={cx + Math.cos(rAngle) * rDist}
-                  y2={cy + Math.sin(rAngle) * rDist}
-                  stroke={ray.color}
-                  strokeWidth={2.0 * (1 - shootT * 0.4)}
-                  strokeLinecap="round"
-                  strokeOpacity={launchAlpha * 0.72}
-                />
-              );
-            })}
-            <Line
-              x1={tx}
-              y1={ty}
-              x2={qx}
-              y2={qy}
-              stroke={primaryHex}
-              strokeWidth={3.4 * (1 - shootT * 0.35)}
-              strokeLinecap="round"
-              strokeOpacity={launchAlpha * 0.9}
-            />
-            <Circle
-              cx={qx}
-              cy={qy}
-              r={11.5 * (1 - shootT * 0.25)}
-              fill={primaryHex}
-              fillOpacity={launchAlpha * 0.3}
-            />
-            <Circle
-              cx={qx}
-              cy={qy}
-              r={5.4 * (1 - shootT * 0.3)}
-              fill={inkHex}
-              fillOpacity={launchAlpha * 0.95}
-            />
-            {launch.shards.map((s, idx) => {
-              const dist = travel * s.speed;
-              const a = launch.angle + s.da;
-              const sx = cx + Math.cos(a) * dist;
-              const sy = cy + Math.sin(a) * dist;
-              const sz = s.size * (1 - shootT * 0.55);
-              const twinkle =
-                0.65 + 0.35 * Math.sin(shootT * 18 + s.phase);
-              const pts = `${sx.toFixed(1)},${(sy - sz).toFixed(1)} ${(sx + sz * 0.72).toFixed(1)},${sy.toFixed(1)} ${sx.toFixed(1)},${(sy + sz).toFixed(1)} ${(sx - sz * 0.72).toFixed(1)},${sy.toFixed(1)}`;
-              return (
-                <Polygon
-                  key={`sh-${idx}`}
-                  points={pts}
-                  fill={s.color}
-                  fillOpacity={launchAlpha * twinkle}
-                />
-              );
-            })}
-          </>
-        )}
-      </Svg>
+      {failed ? (
+        <Image source={getMobileAppIconSource(appIcon)} style={styles.fallback} />
+      ) : (
+        <Animated.View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            left: (size - stage) / 2,
+            top: (size - stage) / 2,
+            width: stage,
+            height: stage,
+            opacity: shown,
+            transform: [{ scale }],
+          }}
+        >
+          <GLView style={StyleSheet.absoluteFill} onContextCreate={onContextCreate} />
+        </Animated.View>
+      )}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
-  wrap: {
-    alignItems: "center",
-    justifyContent: "center",
-  },
+  wrap: { alignItems: "center", justifyContent: "center" },
+  fallback: { width: "44%", height: "44%", borderRadius: 24 },
 });

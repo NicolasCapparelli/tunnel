@@ -313,18 +313,24 @@ export class QuantaServerStore {
   }
 
   authenticateBearer(rawToken: string): AuthenticatedAccount | null {
+    const tokenHash = sha256Hex(rawToken);
     const row = this.db
       .prepare(
-        `SELECT a.id AS account_id, a.label AS label
+        `SELECT a.id AS account_id, a.label AS label, t.last_used_at AS last_used_at
          FROM auth_tokens t
          JOIN accounts a ON a.id = t.account_id
          WHERE t.token_hash = ?`,
       )
-      .get(sha256Hex(rawToken)) as { account_id: string; label: string } | undefined;
+      .get(tokenHash) as
+      | { account_id: string; label: string; last_used_at: string }
+      | undefined;
     if (!row) return null;
-    this.db
-      .prepare("UPDATE auth_tokens SET last_used_at = ? WHERE token_hash = ?")
-      .run(new Date().toISOString(), sha256Hex(rawToken));
+    // Minute precision is enough, and spares a disk write on every request.
+    if (!(Date.now() - Date.parse(row.last_used_at) < 60_000)) {
+      this.db
+        .prepare("UPDATE auth_tokens SET last_used_at = ? WHERE token_hash = ?")
+        .run(new Date().toISOString(), tokenHash);
+    }
     return { accountId: row.account_id, label: row.label };
   }
 

@@ -375,12 +375,15 @@ pub async fn preferences(
     app: tauri::AppHandle,
     state: tauri::State<'_, TunnelState>,
 ) -> Result<(), String> {
-    if startup {
-        app.autolaunch().enable()
-    } else {
-        app.autolaunch().disable()
+    // Only touch the login item when it changes: removing one that isn't there is an error.
+    if app.autolaunch().is_enabled().unwrap_or(!startup) != startup {
+        if startup {
+            app.autolaunch().enable()
+        } else {
+            app.autolaunch().disable()
+        }
+        .map_err(|e| e.to_string())?;
     }
-    .map_err(|e| e.to_string())?;
     let mut s = state.inner.lock().await;
     s.disk.auto_copy = auto_copy;
     s.disk.notifications = notifications;
@@ -780,22 +783,45 @@ pub async fn set_approved_paths(
     Ok(())
 }
 
+/// Reads a raw binary request body, accepting the number array used by the fallback IPC channel.
+pub fn request_bytes(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        tauri::ipc::InvokeBody::Json(value) => {
+            serde_json::from_value(value.clone()).map_err(|e| e.to_string())
+        }
+    }
+}
+
+pub fn request_header(request: &tauri::ipc::Request<'_>, name: &str) -> Result<String, String> {
+    request
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .ok_or_else(|| format!("Missing {name}."))
+}
+
 #[tauri::command]
 pub async fn read_draft_bytes(
     uri: String,
     state: tauri::State<'_, TunnelState>,
-) -> Result<Vec<u8>, String> {
+) -> Result<tauri::ipc::Response, String> {
     let path = {
         let s = state.inner.lock().await;
         owned_path(s.path.parent().unwrap(), &uri)?
     };
-    tokio::task::spawn_blocking(move || std::fs::read(&path).map_err(|e| e.to_string()))
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path).map_err(|e| e.to_string()))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
-pub async fn save_quanta_blob_file(name: String, bytes: Vec<u8>) -> Result<(), String> {
+pub async fn save_quanta_blob_file(request: tauri::ipc::Request<'_>) -> Result<bool, String> {
+    // Header values are ASCII, so the file name travels percent-encoded.
+    let name = percent_decode(&request_header(&request, "x-quanta-key")?);
+    let bytes = request_bytes(&request)?;
     let clean = name
         .chars()
         .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
@@ -805,27 +831,61 @@ pub async fn save_quanta_blob_file(name: String, bytes: Vec<u8>) -> Result<(), S
         .save_file()
         .await
     else {
-        return Ok(());
+        return Ok(false);
     };
     let target = file.path().to_path_buf();
     tokio::task::spawn_blocking(move || std::fs::write(target, bytes).map_err(|e| e.to_string()))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    Ok(true)
+}
+
+fn percent_decode(value: &str) -> String {
+    let raw = value.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let byte = (raw[i] == b'%')
+            .then(|| value.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(byte.unwrap_or(raw[i]));
+        i += if byte.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod percent_decode_tests {
+    #[test]
+    fn decodes_utf8_names_and_leaves_stray_percent_signs() {
+        assert_eq!(super::percent_decode("caf%C3%A9%20menu.pdf"), "café menu.pdf");
+        assert_eq!(super::percent_decode("100%"), "100%");
+        assert_eq!(super::percent_decode("50%zz"), "50%zz");
+    }
 }
 
 #[tauri::command]
 pub async fn write_quanta_cache_blob(
     app: tauri::AppHandle,
-    blob_id: String,
-    bytes: Vec<u8>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
+    let blob_id = request_header(&request, "x-quanta-key")?;
+    let bytes = request_bytes(&request)?;
     if !protocol::valid_save_path_alias(&blob_id) {
         return Err("Invalid blob id.".into());
     }
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("quanta-blobs");
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join(blob_id), bytes).map_err(|e| e.to_string())
+        // A partly written file would be served forever as the finished attachment.
+        let temp = dir.join(format!("{blob_id}.{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&temp, bytes)
+            .and_then(|()| std::fs::rename(&temp, dir.join(&blob_id)))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&temp);
+                e.to_string()
+            })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -835,7 +895,7 @@ pub async fn write_quanta_cache_blob(
 pub async fn read_quanta_cache_blob(
     app: tauri::AppHandle,
     blob_id: String,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<tauri::ipc::Response, String> {
     if !protocol::valid_save_path_alias(&blob_id) {
         return Err("Invalid blob id.".into());
     }
@@ -845,13 +905,15 @@ pub async fn read_quanta_cache_blob(
         .map_err(|e| e.to_string())?
         .join("quanta-blobs")
         .join(blob_id);
-    tokio::task::spawn_blocking(move || match std::fs::read(&target) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    let cached = tokio::task::spawn_blocking(move || match std::fs::read(&target) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.to_string()),
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    // Empty means the attachment isn't cached on this computer.
+    Ok(tauri::ipc::Response::new(cached))
 }
 
 fn store_files(path: &std::path::Path, q: &Quanta) -> Result<Quanta, String> {

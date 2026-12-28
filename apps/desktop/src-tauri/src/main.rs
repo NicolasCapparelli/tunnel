@@ -14,23 +14,24 @@ use tauri::{
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-pub fn show_history(app: &tauri::AppHandle) {
+/// Brings the main window back whether it was hidden, minimized or just behind other windows.
+fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+}
+
+pub fn show_history(app: &tauri::AppHandle) {
+    show_main_window(app);
     let _ = app.emit("tunnel-history", ());
 }
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.show();
-                let _ = w.unminimize();
-                let _ = w.set_focus();
-            }
+            show_main_window(app);
         }))
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_deep_link::init())
@@ -45,11 +46,7 @@ fn main() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _, event| {
                     if event.state() == ShortcutState::Pressed {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.unminimize();
-                            let _ = w.set_focus();
-                        }
+                        show_main_window(app);
                         let _ = app.emit("quanta-quick-capture", ());
                     }
                 })
@@ -80,12 +77,7 @@ fn main() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "quit" => app.exit(0),
                     "history" => show_history(app),
-                    _ => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
-                    }
+                    _ => show_main_window(app),
                 })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
@@ -94,10 +86,7 @@ fn main() {
                         ..
                     } = event
                     {
-                        if let Some(w) = tray.app_handle().get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
+                        show_main_window(tray.app_handle());
                     }
                 })
                 .build(app)?;
@@ -154,23 +143,12 @@ fn main() {
         ])
         .build(tauri::generate_context!())
         .expect("Quanta failed to build")
-        .run(|app, event| {
+        .run(|_app, _event| {
+            // Closing the window only hides it, so clicking the Dock icon has to bring it back.
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen {
-                has_visible_windows,
-                ..
-            } = event
-            {
-                if !has_visible_windows {
-                    if let Some(w) = app.get_webview_window("main") {
-                        let _ = w.show();
-                        let _ = w.unminimize();
-                        let _ = w.set_focus();
-                    }
-                }
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                show_main_window(_app);
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (app, event);
         });
 }
 
@@ -357,6 +335,26 @@ async fn get_quanta_secret(app: tauri::AppHandle) -> Result<Option<String>, Stri
     .map_err(|e| e.to_string())?
 }
 
+/// Writes a file only its owner can read; the mode applies from creation, not afterwards.
+fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        // Also tightens a file that an older version created with wider permissions.
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(data)
+}
+
 #[tauri::command]
 async fn set_quanta_secret(app: tauri::AppHandle, value: String) -> Result<(), String> {
     let path = auth_file_path(&app)?;
@@ -364,12 +362,7 @@ async fn set_quanta_secret(app: tauri::AppHandle, value: String) -> Result<(), S
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&path, &value).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
+        write_private(&path, value.as_bytes()).map_err(|e| e.to_string())?;
         #[cfg(windows)]
         {
             let _ = keyring::Entry::new("Quanta", "server-auth")
@@ -414,9 +407,9 @@ fn quanta_db_path(app: &tauri::AppHandle, account_key: &str) -> Result<std::path
 async fn load_quanta_db(
     app: tauri::AppHandle,
     account_key: String,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<tauri::ipc::Response, String> {
     let target = quanta_db_path(&app, &account_key)?;
-    tokio::task::spawn_blocking(move || match std::fs::read(&target) {
+    let saved = tokio::task::spawn_blocking(move || match std::fs::read(&target) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::read(target.with_extension("sqlite.bak")) {
@@ -428,15 +421,18 @@ async fn load_quanta_db(
         Err(error) => Err(error.to_string()),
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    // Raw bytes: a JSON number array is several times larger. Empty means nothing is saved yet.
+    Ok(tauri::ipc::Response::new(saved.unwrap_or_default()))
 }
 
 #[tauri::command]
 async fn save_quanta_db(
     app: tauri::AppHandle,
-    account_key: String,
-    bytes: Vec<u8>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
+    let account_key = request_header(&request, "x-quanta-key")?;
+    let bytes = request_bytes(&request)?;
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let target = quanta_db_path(&app, &account_key)?;
     let temp = dir.join(format!("quanta-{account_key}.sqlite.tmp"));

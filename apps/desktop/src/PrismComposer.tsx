@@ -8,20 +8,18 @@ import {
   Flame,
   Folder,
   FolderPlus,
-  Hash,
   HelpCircle,
   Lightbulb,
   Link2,
-  Mic,
   Monitor,
   Paperclip,
   Pin,
   Plus,
   Scale,
+  Slash,
   Sparkles,
   X,
 } from "lucide-react";
-import type { Attachment } from "@quanta/shared";
 import {
   detectActiveTrigger,
   findContextProjectForSection,
@@ -36,27 +34,29 @@ import {
   type RoutingPill,
 } from "@quanta/shared/routing";
 
-export interface DraftAttachment extends Attachment {
-  preview?: string;
-  rawBytes?: Uint8Array;
-}
+import type { DraftAttachment } from "./attachments";
+import { bridge } from "./bridge";
 
-interface PrismComposerProps {
+export type { DraftAttachment } from "./attachments";
+
+export interface PrismComposerProps {
   catalog: RoutingCatalog;
   attachments: DraftAttachment[];
   busy: boolean;
   defaultTarget?: (DefaultProjectTarget & { projectName: string }) | null;
   compact?: boolean;
+  /** The surface's draft. Read once: remount with a new key to load another one. */
   initialSegments?: readonly ComposerSegment[];
   recentTargets?: ReadonlyArray<Omit<RoutingPill, "id">>;
   onDraftChange?: (segments: ComposerSegment[]) => void;
   onTypingPulse?: (dir: 1 | -1) => void;
   onPickAttachments: () => void;
-  onDropFiles?: (files: File[]) => void;
-  onPaste: (pastedText: string) => void;
+  onAddFiles: (files: File[]) => void;
   onRemoveAttachment: (index: number) => void;
   onArrowUpEmpty?: () => void;
-  onSubmit: (plan: ResolvedQuantaPlan) => Promise<void>;
+  /** `implied` is true when the quanta simply goes where the composer already points. */
+  onSubmit: (plan: ResolvedQuantaPlan, implied: boolean) => Promise<void>;
+  onNotify: (message: string) => void;
 }
 
 let pillSeq = 1;
@@ -64,6 +64,7 @@ let pillSeq = 1;
 function extractSegmentsFromEditor(
   root: HTMLElement,
   pillMap: Map<string, RoutingPill>,
+  partial = false,
 ): ComposerSegment[] {
   const segments: ComposerSegment[] = [];
   const pushText = (t: string) => {
@@ -87,7 +88,8 @@ function extractSegmentsFromEditor(
       return;
     }
     if (el.tagName === "BR") {
-      pushText("\n");
+      // A break that ends its line only holds the line open; counting it would double blank lines.
+      if (partial || el.nextSibling) pushText("\n");
       return;
     }
     const isBlock =
@@ -118,7 +120,7 @@ function getTextAndPillsBeforeCaret(
   const frag = pre.cloneContents();
   const wrapper = document.createElement("div");
   wrapper.appendChild(frag);
-  const segs = extractSegmentsFromEditor(wrapper, pillMap);
+  const segs = extractSegmentsFromEditor(wrapper, pillMap, true);
   const pillsBefore: RoutingPill[] = [];
   let textBefore = "";
   for (const s of segs) {
@@ -132,6 +134,18 @@ function getTextAndPillsBeforeCaret(
   return { textBefore, pillsBefore };
 }
 
+function focusEnd(root: HTMLElement) {
+  root.focus();
+  const range = document.createRange();
+  range.selectNodeContents(root);
+  range.collapse(false);
+  const sel = window.getSelection();
+  sel?.removeAllRanges();
+  sel?.addRange(range);
+}
+
+const same = (a?: string, b?: string) => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
+
 export default function PrismComposer({
   catalog,
   attachments,
@@ -143,11 +157,11 @@ export default function PrismComposer({
   onDraftChange,
   onTypingPulse,
   onPickAttachments,
-  onDropFiles,
-  onPaste,
+  onAddFiles,
   onRemoveAttachment,
   onArrowUpEmpty,
   onSubmit,
+  onNotify,
 }: PrismComposerProps) {
   const editorRef = useRef<HTMLDivElement | null>(null);
   const pillMapRef = useRef<Map<string, RoutingPill>>(new Map());
@@ -158,8 +172,11 @@ export default function PrismComposer({
   const [trigger, setTrigger] = useState<ActiveTrigger | null>(null);
   const [contextProject, setContextProject] = useState<RoutingPill | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const [dragOverFiles, setDragOverFiles] = useState(false);
+  const [dropping, setDropping] = useState(false);
   const hydratedRef = useRef(false);
+  // Escape hides suggestions for the token being typed, not just until the next key.
+  const dismissedRef = useRef<string | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
 
   const plan = useMemo(
     () => resolveComposerSegments(segments, catalog, defaultTarget),
@@ -174,6 +191,10 @@ export default function PrismComposer({
   useEffect(() => {
     setSelectedIndex(0);
   }, [trigger?.sigil, trigger?.query, options.length]);
+
+  useEffect(() => {
+    listRef.current?.children[selectedIndex]?.scrollIntoView({ block: "nearest" });
+  }, [selectedIndex]);
 
   const syncFromDom = (emitSpin = false) => {
     const root = editorRef.current;
@@ -198,7 +219,12 @@ export default function PrismComposer({
       setTrigger(null);
       return;
     }
-    const active = detectActiveTrigger(caret.textBefore, caret.textBefore.length);
+    let active = detectActiveTrigger(caret.textBefore, caret.textBefore.length);
+    if (!active || dismissedRef.current !== `${active.sigil}${active.start}`) {
+      dismissedRef.current = null;
+    } else {
+      active = null;
+    }
     setTrigger(active);
     if (active?.sigil === "/" || active?.sigil === "#") {
       const allPills = nextSegments
@@ -316,7 +342,11 @@ export default function PrismComposer({
     if (hydratedRef.current) return;
     hydratedRef.current = true;
     const root = editorRef.current;
-    if (!root || !initialSegments || initialSegments.length === 0) return;
+    if (!root) return;
+    if (!initialSegments || initialSegments.length === 0) {
+      focusEnd(root);
+      return;
+    }
     root.innerHTML = "";
     pillMapRef.current.clear();
     let totalLen = 0;
@@ -332,7 +362,15 @@ export default function PrismComposer({
     }
     prevContentLenRef.current = totalLen;
     setSegments([...initialSegments]);
+    focusEnd(root);
   }, []);
+
+  // The editor is locked while a quanta is being saved; hand the caret back if that failed.
+  const wasBusy = useRef(busy);
+  useEffect(() => {
+    if (wasBusy.current && !busy && editorRef.current) focusEnd(editorRef.current);
+    wasBusy.current = busy;
+  }, [busy]);
 
   const insertOption = (option: AutocompleteOption) => {
     const root = editorRef.current;
@@ -390,23 +428,34 @@ export default function PrismComposer({
     root.focus();
   };
 
-  const handleSubmit = async () => {
-    if (busy) return;
-    const hasContent = Boolean(plan.cleanText.trim() || attachments.length > 0);
-    if (!hasContent) return;
-    await onSubmit(plan);
-    if (editorRef.current) {
-      editorRef.current.innerHTML = "";
-    }
-    pillMapRef.current.clear();
-    prevContentLenRef.current = 0;
-    setSegments([]);
-    onDraftChange?.([]);
+  const hasDraft = Boolean(plan.cleanText.trim() || attachments.length > 0);
+  const onlyRoute =
+    plan.routes.length === 1 && !plan.inSingularity && plan.devices.length === 0
+      ? plan.routes[0]
+      : null;
+  const implied = defaultTarget
+    ? onlyRoute?.projectId === defaultTarget.projectId &&
+      (!onlyRoute.sectionName || same(onlyRoute.sectionName, defaultTarget.sectionName))
+    : compact && plan.inSingularity && !plan.routes.length && !plan.devices.length;
+
+  const handleSubmit = () => {
+    if (busy || !hasDraft) return;
     setTrigger(null);
+    void onSubmit(plan, implied);
   };
 
-  const hasDraft = Boolean(plan.cleanText.trim() || attachments.length > 0);
-  const isEmpty = segments.length === 0 || (segments.length === 1 && segments[0].kind === "text" && !segments[0].text.trim());
+  const insertPlain = (text: string) => {
+    const root = editorRef.current;
+    if (!root || !text) return;
+    const sel = window.getSelection();
+    if (!sel?.rangeCount || !root.contains(sel.anchorNode)) focusEnd(root);
+    document.execCommand("insertText", false, text.replace(/\r\n?/g, "\n"));
+    syncFromDom(true);
+  };
+
+  const isEmpty =
+    segments.length === 0 ||
+    (segments.length === 1 && segments[0].kind === "text" && !segments[0].text.trim());
 
   const projectNamesById = useMemo(() => {
     const m = new Map<string, string>();
@@ -414,8 +463,59 @@ export default function PrismComposer({
     return m;
   }, [catalog.projects]);
 
+  const modifiers = [
+    ...(plan.kind !== "note"
+      ? [
+          plan.kind === "ephemeral" && plan.ttlMs
+            ? `temp ${Math.max(1, Math.round(plan.ttlMs / 60_000))}m`
+            : plan.kind,
+        ]
+      : []),
+    ...(plan.pinned ? ["pinned"] : []),
+  ];
+
+  const destinations = [
+    ...plan.routes.map(
+      (r) =>
+        (r.projectId
+          ? projectNamesById.get(r.projectId) ?? "Project"
+          : r.createProject?.name ?? "Project") + (r.sectionName ? ` /${r.sectionName}` : ""),
+    ),
+    ...plan.devices.map(
+      (d) => `>${d.deviceName}${d.savePathAlias ? `/${d.savePathAlias}` : ""}`,
+    ),
+    ...(plan.inSingularity ? ["Singularity"] : []),
+  ];
+
+  const summaryText = [
+    modifiers.length ? modifiers.join(" · ") : "",
+    !implied && destinations.length ? `to ${destinations.join(", ")}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
   return (
-    <div className={"prism-composer-wrap" + (compact ? " compact" : "")}>
+    <div
+      className={
+        "prism-composer-wrap" + (compact ? " compact" : "") + (dropping ? " dropping" : "")
+      }
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes("Files")) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+        setDropping(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDropping(false);
+        const files = Array.from(e.dataTransfer.files);
+        if (files.length) onAddFiles(files);
+        else insertPlain(e.dataTransfer.getData("text/plain"));
+      }}
+    >
       {trigger && options.length > 0 && (
         <div className="prism-autocomplete" role="listbox" aria-label="Routing suggestions">
           <div className="prism-autocomplete-header">
@@ -427,16 +527,14 @@ export default function PrismComposer({
             {trigger.sigil === ">" && "Paired & remote devices"}
             {trigger.sigil === "&" && "Quanta types & modifiers"}
           </div>
-          <div className="prism-autocomplete-list">
+          <div className="prism-autocomplete-list" ref={listRef}>
             {options.map((opt, idx) => (
               <button
                 key={opt.id}
                 type="button"
                 role="option"
                 aria-selected={idx === selectedIndex}
-                className={
-                  "prism-ac-item" + (idx === selectedIndex ? " active" : "")
-                }
+                className={"prism-ac-item" + (idx === selectedIndex ? " active" : "")}
                 onMouseDown={(e) => {
                   e.preventDefault();
                   insertOption(opt);
@@ -452,7 +550,7 @@ export default function PrismComposer({
                     ))}
                   {opt.kind === "singularity" && <Sparkles size={14} />}
                   {opt.kind === "create-project" && <FolderPlus size={14} />}
-                  {opt.kind === "section" && <Hash size={14} />}
+                  {opt.kind === "section" && <Slash size={13} />}
                   {opt.kind === "create-section" && <Plus size={14} />}
                   {opt.kind === "device" && <Monitor size={14} />}
                   {opt.kind === "quanta-type" &&
@@ -488,9 +586,10 @@ export default function PrismComposer({
                   </span>
                   {(opt.kind === "project" ||
                     opt.kind === "create-project" ||
-                    opt.kind === "singularity") && (
-                    <span className="prism-ac-path">{opt.fullPath}</span>
-                  )}
+                    opt.kind === "singularity") &&
+                    opt.fullPath !== opt.name && (
+                      <span className="prism-ac-path">{opt.fullPath}</span>
+                    )}
                   {opt.kind === "quanta-type" && (
                     <span className="prism-ac-path">{opt.description}</span>
                   )}
@@ -510,60 +609,23 @@ export default function PrismComposer({
         </div>
       )}
 
-      <div
-        className={"prism-card" + (dragOverFiles ? " drag-files-over" : "")}
-        onDragOver={(e) => {
-          if (!onDropFiles) return;
-          if (e.dataTransfer?.types?.includes("Files")) {
-            e.preventDefault();
-            e.dataTransfer.dropEffect = "copy";
-            setDragOverFiles(true);
-          }
-        }}
-        onDragLeave={(e) => {
-          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-            setDragOverFiles(false);
-          }
-        }}
-        onDrop={(e) => {
-          setDragOverFiles(false);
-          if (!onDropFiles) return;
-          const files = Array.from(e.dataTransfer?.files ?? []);
-          if (files.length > 0) {
-            e.preventDefault();
-            e.stopPropagation();
-            onDropFiles(files);
-          }
-        }}
-      >
-        {dragOverFiles && (
-          <div className="prism-drop-banner" aria-hidden="true">
-            Drop images or files to attach
-          </div>
-        )}
+      <div className="prism-card">
         <div className="prism-editor-area">
           {isEmpty && (
             <div className="prism-placeholder" aria-hidden="true">
-              {defaultTarget ? (
-                <>
-                  Add to <code>{defaultTarget.projectName}</code>
-                  {defaultTarget.sectionName ? (
-                    <> <code>/{defaultTarget.sectionName}</code></>
-                  ) : null}
-                  … <code>@</code> project · <code>/</code> section · <code>&amp;</code> type · <code>&gt;</code> device
-                </>
-              ) : (
-                <>
-                  Drop an idea, markdown note, or file… <code>@</code> project ·{" "}
-                  <code>/</code> section · <code>&amp;</code> task/temp · <code>&gt;</code> device
-                </>
-              )}
+              {defaultTarget
+                ? `Add to ${defaultTarget.projectName}${
+                    defaultTarget.sectionId ? ` /${defaultTarget.sectionName}` : ""
+                  }…`
+                : compact
+                  ? "Add to Singularity…"
+                  : "What’s on your mind?"}
             </div>
           )}
           <div
             ref={editorRef}
             className="prism-editor"
-            contentEditable
+            contentEditable={!busy}
             suppressContentEditableWarning
             role="textbox"
             aria-multiline="true"
@@ -571,13 +633,17 @@ export default function PrismComposer({
             onInput={() => syncFromDom(true)}
             onClick={() => syncFromDom(false)}
             onKeyUp={(e) => {
-              if (
-                ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)
-              ) {
+              if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
                 syncFromDom(false);
               }
             }}
+            onDragStart={(e) => e.preventDefault()}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if ((e.metaKey || e.ctrlKey) && ["b", "i", "u"].includes(e.key.toLowerCase())) {
+                e.preventDefault(); // Quanta use Markdown rather than rich HTML.
+                return;
+              }
               if (e.key === "Backspace" && prevContentLenRef.current === 0) {
                 onTypingPulse?.(-1);
               }
@@ -594,13 +660,14 @@ export default function PrismComposer({
                   );
                   return;
                 }
-                if (e.key === "Enter" || e.key === "Tab") {
+                if ((e.key === "Enter" && !e.metaKey && !e.ctrlKey) || e.key === "Tab") {
                   e.preventDefault();
                   insertOption(options[selectedIndex] ?? options[0]);
                   return;
                 }
                 if (e.key === "Escape") {
                   e.preventDefault();
+                  dismissedRef.current = `${trigger.sigil}${trigger.start}`;
                   setTrigger(null);
                   return;
                 }
@@ -617,7 +684,7 @@ export default function PrismComposer({
               }
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                 e.preventDefault();
-                void handleSubmit();
+                handleSubmit();
                 return;
               }
               // Auto-continue markdown bullet / numbered / task lists on Enter, indent/outdent on Tab
@@ -638,13 +705,13 @@ export default function PrismComposer({
                   if (e.key === "Enter" && !e.shiftKey) {
                     const taskM = currentLine.match(/^([ \t]*)([-*+])\s+\[([ xX])\]\s*(.*)$/);
                     const bulletM = !taskM ? currentLine.match(/^([ \t]*)([-*+])\s+(.*)$/) : null;
-                    const numM = !taskM && !bulletM ? currentLine.match(/^([ \t]*)(\d+)\.\s+(.*)$/) : null;
+                    const numM =
+                      !taskM && !bulletM ? currentLine.match(/^([ \t]*)(\d+)\.\s+(.*)$/) : null;
                     if (taskM || bulletM || numM) {
                       const indent = (taskM ?? bulletM ?? numM)![1];
                       const body = (taskM ? taskM[4] : (bulletM ?? numM)![3]).trim();
                       e.preventDefault();
                       if (!body) {
-                        // Empty bullet: outdent 2 spaces or exit list cleanly
                         const sel = window.getSelection();
                         if (sel && sel.rangeCount > 0) {
                           const r = sel.getRangeAt(0);
@@ -721,25 +788,14 @@ export default function PrismComposer({
               }
             }}
             onPaste={(e) => {
-              const pastedFiles: File[] = [];
-              const items = Array.from(e.clipboardData?.items ?? []);
-              for (const item of items) {
-                if (item.kind === "file") {
-                  const f = item.getAsFile();
-                  if (f) pastedFiles.push(f);
-                }
-              }
-              if (pastedFiles.length > 0 && onDropFiles) {
-                e.preventDefault();
-                onDropFiles(pastedFiles);
-                return;
-              }
               e.preventDefault();
               const plain = e.clipboardData.getData("text/plain");
-              if (plain) {
-                document.execCommand("insertText", false, plain);
-                syncFromDom(true);
-                onPaste(plain);
+              const files = Array.from(e.clipboardData.files);
+              // Office apps add a picture of the copied text; the text is what's wanted then.
+              if (files.length && !(plain && e.clipboardData.types.includes("text/html"))) {
+                onAddFiles(files);
+              } else {
+                insertPlain(plain);
               }
             }}
           />
@@ -796,16 +852,17 @@ export default function PrismComposer({
               className="prism-tool-btn"
               onClick={onPickAttachments}
               title="Attach files or images"
+              aria-label="Attach files or images"
             >
-              <Paperclip size={16} />
-              <span>Attach</span>
+              <Paperclip size={17} />
             </button>
             <button
               type="button"
               className="prism-tool-btn"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={async () => {
                 try {
-                  if (onDropFiles && navigator.clipboard.read) {
+                  if (navigator.clipboard?.read) {
                     const clipItems = await navigator.clipboard.read();
                     const files: File[] = [];
                     for (const item of clipItems) {
@@ -821,7 +878,7 @@ export default function PrismComposer({
                       }
                     }
                     if (files.length > 0) {
-                      onDropFiles(files);
+                      onAddFiles(files);
                       return;
                     }
                   }
@@ -829,78 +886,32 @@ export default function PrismComposer({
                   /* Fall back to text clipboard read below. */
                 }
                 try {
-                  const text = await navigator.clipboard.readText();
-                  if (text && editorRef.current) {
-                    editorRef.current.focus();
-                    document.execCommand("insertText", false, text);
-                    syncFromDom(true);
-                    onPaste(text);
-                  }
+                  const text = await bridge.readClipboard();
+                  if (text) insertPlain(text);
+                  else onNotify("There’s no text on the clipboard.");
                 } catch {
-                  /* Ignore clipboard read denial. */
+                  onNotify("There’s no text on the clipboard. Press ⌘V to paste an image.");
                 }
               }}
-              title="Paste text or image from clipboard"
+              title="Paste from clipboard"
+              aria-label="Paste from clipboard"
             >
-              <ClipboardPaste size={16} />
-              <span>Paste</span>
-            </button>
-            <button
-              type="button"
-              className="prism-tool-btn muted"
-              disabled
-              title="Built-in dictation coming soon"
-            >
-              <Mic size={16} />
+              <ClipboardPaste size={17} />
             </button>
           </div>
 
           <div className="prism-actions-right">
-            <div className="prism-route-summary" title="Resolved routing targets">
-              {plan.kind !== "note" && (
-                <span className={`prism-dest-tag kind-${plan.kind}`}>
-                  {plan.kind === "ephemeral" && plan.ttlMs
-                    ? `temp · ${Math.max(1, Math.round(plan.ttlMs / 60_000))}m`
-                    : plan.kind}
-                </span>
-              )}
-              {plan.pinned && (
-                <span className="prism-dest-tag kind-pin">pinned</span>
-              )}
-              {plan.inSingularity &&
-                plan.routes.length === 0 &&
-                plan.devices.length === 0 && (
-                  <span className="prism-dest-tag singularity">
-                    <Sparkles size={12} /> Singularity
-                  </span>
-                )}
-              {plan.routes.map((r, i) => (
-                <span key={i} className="prism-dest-tag project">
-                  {r.projectId
-                    ? projectNamesById.get(r.projectId) ?? "Project"
-                    : r.createProject?.name}
-                  {r.sectionName ? ` /${r.sectionName}` : ""}
-                </span>
-              ))}
-              {plan.devices.map((d, i) => (
-                <span key={i} className="prism-dest-tag device">
-                  &gt;{d.deviceName}
-                  {d.savePathAlias ? `/${d.savePathAlias}` : ""}
-                </span>
-              ))}
-              {plan.inSingularity &&
-                (plan.routes.length > 0 || plan.devices.length > 0) && (
-                  <span className="prism-dest-tag singularity">
-                    <Sparkles size={12} /> Singularity
-                  </span>
-                )}
-            </div>
+            {hasDraft && summaryText && (
+              <span className="prism-route-summary" title={summaryText}>
+                {summaryText}
+              </span>
+            )}
             <button
               type="button"
               className="prism-submit-btn"
               disabled={busy || !hasDraft}
-              onClick={() => void handleSubmit()}
-              title="Save / Route Quanta (⌘↵)"
+              onClick={handleSubmit}
+              title="Send (⌘↵)"
             >
               <ArrowUp size={18} />
               <span>{busy ? "Saving…" : "Send"}</span>

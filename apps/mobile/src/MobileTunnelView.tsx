@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import {
+  Alert,
   FlatList,
   Image,
   Pressable,
@@ -10,10 +11,9 @@ import {
   View,
 } from "react-native";
 import {
-  ArrowDownLeft,
   ArrowUp,
-  ArrowUpRight,
   Camera,
+  Check,
   ClipboardPaste,
   Copy,
   Download,
@@ -26,18 +26,21 @@ import {
   X,
 } from "lucide-react-native";
 import * as Clipboard from "expo-clipboard";
-import { useAuroraTokens, nativeColor } from "@aurora/react-native";
 import type {
   Attachment,
   ConnectionStatus,
   Credentials,
   Transfer,
 } from "@quanta/shared";
+import { formatWhen } from "@quanta/shared/feed";
 import type { AppIconId } from "@quanta/shared/quanta";
 import { getMobileAppIconSource } from "./app-icons";
+import { useColors } from "./colors";
+import { type } from "./type";
 import { saveFile, shareFile } from "./files";
+import { Segmented } from "./Segmented";
 import SendRail from "./SendRail";
-import { DotField, PhotoStack, PhotoViewer } from "./DuskPrimitives";
+import { PhotoStack, PhotoViewer } from "./DuskPrimitives";
 
 interface MobileTunnelViewProps {
   links: readonly Credentials[];
@@ -61,6 +64,8 @@ interface MobileTunnelViewProps {
   onRetry: (t: Transfer) => Promise<void>;
   onClearHistory: () => void;
   onOpenSettings: () => void;
+  /** Sweeps light across the dotted page. */
+  onSheen: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -86,26 +91,14 @@ export default function MobileTunnelView({
   onRetry,
   onClearHistory,
   onOpenSettings,
+  onSheen,
   onNotify,
 }: MobileTunnelViewProps) {
-  const tokens = useAuroraTokens();
-  const c = {
-    surface: nativeColor(tokens.surface),
-    paper: nativeColor(tokens.surfaceContainer),
-    deep: nativeColor(tokens.surfaceContainerLow),
-    inset: nativeColor(tokens.surfaceContainerHighest),
-    ink: nativeColor(tokens.onSurface),
-    muted: nativeColor(tokens.onSurfaceVariant),
-    primary: nativeColor(tokens.primary),
-    onPrimary: nativeColor(tokens.onPrimary),
-    line: nativeColor(tokens.outlineVariant),
-    error: nativeColor(tokens.error),
-  };
+  const c = useColors();
 
   const [subTab, setSubTab] = useState<"compose" | "history">("compose");
   const [filter, setFilter] = useState<"received" | "sent" | "all">("received");
   const [search, setSearch] = useState("");
-  const [sheen, setSheen] = useState(0);
   const [viewerPhotos, setViewerPhotos] = useState<Attachment[] | null>(null);
 
   const filtered = useMemo(() => {
@@ -130,17 +123,32 @@ export default function MobileTunnelView({
     .map((a, idx) => ({ a, idx }))
     .filter(({ a }) => !a.mimeType.startsWith("image/"));
 
+  const confirmClear = () =>
+    Alert.alert(
+      "Clear Tunnel history?",
+      "This removes every sent and received item from this phone. Files you saved stay where they are.",
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Clear", style: "destructive", onPress: onClearHistory },
+      ],
+    );
+
   const triggerSend = () => {
-    setSheen((s) => s + 1);
+    onSheen();
     return onSend();
   };
+
+  const press = ({ pressed }: { pressed: boolean }) => [
+    styles.actionBtn,
+    pressed && { backgroundColor: c.inset },
+  ];
 
   const composerColumn = (
     <View style={styles.composerCol}>
       <View
         style={[
           styles.composerCard,
-          { backgroundColor: c.paper, borderColor: c.line },
+          { backgroundColor: c.paper, borderColor: c.hairline, boxShadow: c.shadowLift },
         ]}
       >
         {!draft && attachments.length === 0 && (
@@ -172,9 +180,10 @@ export default function MobileTunnelView({
           textAlignVertical="top"
           value={draft}
           onChangeText={onChangeDraft}
+          accessibilityLabel="Text to tunnel"
           placeholder="Ready to stochastically appear somewhere else?"
           placeholderTextColor={c.muted}
-          style={[styles.input, { color: c.ink }]}
+          style={[styles.input, !draft && type.prompt, { color: c.ink }]}
         />
 
         {draftFiles.length > 0 && (
@@ -196,7 +205,12 @@ export default function MobileTunnelView({
                 >
                   {a.name}
                 </Text>
-                <Pressable onPress={() => onRemoveAttachment(idx)} hitSlop={8}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Remove ${a.name}`}
+                  onPress={() => onRemoveAttachment(idx)}
+                  hitSlop={12}
+                >
                   <X size={13} color={c.muted} />
                 </Pressable>
               </View>
@@ -205,35 +219,44 @@ export default function MobileTunnelView({
         )}
       </View>
 
-      {/* Four equal 60dp icon buttons: Attach, OCR, Camera, Paste (classic Tunnel row) */}
-      <View style={styles.actionRow}>
+      {/* Attach, OCR, Camera, Paste: the classic Tunnel row */}
+      <View
+        style={[
+          styles.actionRow,
+          { backgroundColor: c.paper, borderColor: c.hairline, boxShadow: c.shadowLift },
+        ]}
+      >
         <Pressable
+          accessibilityRole="button"
           accessibilityLabel="Attach files"
           onPress={onAttach}
-          style={[styles.actionBtn, { backgroundColor: c.paper, borderColor: c.line }]}
+          style={press}
         >
-          <Paperclip size={21} color={c.ink} />
+          <Paperclip size={25} strokeWidth={1.7} color={c.muted} />
         </Pressable>
         <Pressable
-          accessibilityLabel="Scan text with OCR"
+          accessibilityRole="button"
+          accessibilityLabel="Scan text with the camera"
           onPress={onOcr}
-          style={[styles.actionBtn, { backgroundColor: c.paper, borderColor: c.line }]}
+          style={press}
         >
-          <ScanText size={21} color={c.ink} />
+          <ScanText size={25} strokeWidth={1.7} color={c.muted} />
         </Pressable>
         <Pressable
-          accessibilityLabel="Take photo"
+          accessibilityRole="button"
+          accessibilityLabel="Take a photo"
           onPress={onCamera}
-          style={[styles.actionBtn, { backgroundColor: c.paper, borderColor: c.line }]}
+          style={press}
         >
-          <Camera size={21} color={c.ink} />
+          <Camera size={25} strokeWidth={1.7} color={c.muted} />
         </Pressable>
         <Pressable
+          accessibilityRole="button"
           accessibilityLabel="Paste from clipboard"
           onPress={onPaste}
-          style={[styles.actionBtn, { backgroundColor: c.paper, borderColor: c.line }]}
+          style={press}
         >
-          <ClipboardPaste size={21} color={c.ink} />
+          <ClipboardPaste size={25} strokeWidth={1.7} color={c.muted} />
         </Pressable>
       </View>
     </View>
@@ -241,34 +264,16 @@ export default function MobileTunnelView({
 
   return (
     <View style={styles.container}>
-      <DotField
-        trigger={sheen}
-        ink={c.ink}
-        accent={c.primary}
-      />
-
       {/* Tunnel / History switcher */}
-      <View style={[styles.subSwitch, { backgroundColor: c.deep }]}>
-        {(["compose", "history"] as const).map((k) => (
-          <Pressable
-            key={k}
-            onPress={() => setSubTab(k)}
-            style={[
-              styles.subBtn,
-              subTab === k && { backgroundColor: c.paper },
-            ]}
-          >
-            <Text
-              style={[
-                styles.subText,
-                { color: subTab === k ? c.primary : c.muted },
-              ]}
-            >
-              {k === "compose" ? "Tunnel" : `History (${history.length})`}
-            </Text>
-          </Pressable>
-        ))}
-      </View>
+      <Segmented
+        label="Tunnel or history"
+        value={subTab}
+        onChange={setSubTab}
+        options={[
+          { id: "compose", name: "Tunnel" },
+          { id: "history", name: history.length ? `History (${history.length})` : "History" },
+        ]}
+      />
 
       {subTab === "compose" ? (
         <View style={styles.composeWrap}>
@@ -277,7 +282,7 @@ export default function MobileTunnelView({
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.chipsRow}
-            style={{ flexGrow: 0 }}
+            style={styles.chips}
           >
             {links.map((link) => {
               const selected = destinations.includes(link.serverId);
@@ -285,14 +290,11 @@ export default function MobileTunnelView({
               return (
                 <Pressable
                   key={link.serverId}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: selected }}
+                  accessibilityLabel={`Send to ${link.desktopName}, ${online ? "connected" : "offline"}`}
                   onPress={() => onToggleDestination(link.serverId)}
-                  style={[
-                    styles.destChip,
-                    {
-                      backgroundColor: selected ? c.paper : c.deep,
-                      borderColor: selected ? c.primary : c.line,
-                    },
-                  ]}
+                  style={[styles.destChip, c.raised]}
                 >
                   <View
                     style={[
@@ -308,18 +310,17 @@ export default function MobileTunnelView({
                   >
                     {link.desktopName}
                   </Text>
+                  {selected && <Check size={15} strokeWidth={2.4} color={c.ink} />}
                 </Pressable>
               );
             })}
             <Pressable
               onPress={onOpenSettings}
-              style={[
-                styles.destChip,
-                { backgroundColor: c.deep, borderColor: c.line },
-              ]}
+              accessibilityRole="button"
+              style={[styles.destChip, c.raised]}
             >
-              <Text style={[styles.destText, { color: c.primary }]}>
-                {links.length ? "Linked" : "Pair desktop"}
+              <Text style={[styles.destText, { color: links.length ? c.muted : c.primary }]}>
+                {links.length ? "Manage" : "Pair a desktop"}
               </Text>
             </Pressable>
           </ScrollView>
@@ -331,13 +332,20 @@ export default function MobileTunnelView({
                 <Pressable
                   disabled={!canSend}
                   onPress={() => void triggerSend()}
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: !canSend }}
                   style={[
                     styles.underBtn,
-                    { backgroundColor: c.primary, opacity: canSend ? 1 : 0.45 },
+                    { backgroundColor: canSend ? c.primary : c.inset },
                   ]}
                 >
-                  <ArrowUp size={20} color={c.onPrimary} />
-                  <Text style={[styles.underBtnText, { color: c.onPrimary }]}>
+                  <ArrowUp size={20} color={canSend ? c.onPrimary : c.muted} />
+                  <Text
+                    style={[
+                      styles.underBtnText,
+                      { color: canSend ? c.onPrimary : c.muted },
+                    ]}
+                  >
                     {sending ? "Tunneling…" : "Tunnel"}
                   </Text>
                 </Pressable>
@@ -347,14 +355,7 @@ export default function MobileTunnelView({
                   ready={canSend}
                   busy={sending}
                   onSend={() => void triggerSend()}
-                  onUse={() => setSheen((s) => s + 1)}
-                  c={{
-                    primary: c.primary,
-                    onPrimary: c.onPrimary,
-                    line: c.line,
-                    paper: c.paper,
-                    muted: c.muted,
-                  }}
+                  c={c}
                 />
               )}
             </View>
@@ -372,14 +373,7 @@ export default function MobileTunnelView({
                 ready={canSend}
                 busy={sending}
                 onSend={() => void triggerSend()}
-                onUse={() => setSheen((s) => s + 1)}
-                c={{
-                  primary: c.primary,
-                  onPrimary: c.onPrimary,
-                  line: c.line,
-                  paper: c.paper,
-                  muted: c.muted,
-                }}
+                c={c}
               />
             </View>
           )}
@@ -387,45 +381,38 @@ export default function MobileTunnelView({
       ) : (
         <View style={styles.historyWrap}>
           <View style={styles.filterRow}>
-            <View style={[styles.subSwitch, { backgroundColor: c.deep, flex: 1 }]}>
-              {(["received", "sent", "all"] as const).map((tab) => (
-                <Pressable
-                  key={tab}
-                  onPress={() => setFilter(tab)}
-                  style={[
-                    styles.subBtn,
-                    filter === tab && { backgroundColor: c.paper },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.subText,
-                      { color: filter === tab ? c.primary : c.muted },
-                    ]}
-                  >
-                    {tab[0].toUpperCase() + tab.slice(1)}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
+            <Segmented
+              label="Show"
+              style={{ flex: 1 }}
+              value={filter}
+              onChange={setFilter}
+              options={[
+                { id: "received", name: "Received" },
+                { id: "sent", name: "Sent" },
+                { id: "all", name: "All" },
+              ]}
+            />
             {history.length > 0 && (
-              <Pressable onPress={onClearHistory} style={{ padding: 8 }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Clear Tunnel history"
+                onPress={confirmClear}
+                style={styles.iconBtn}
+              >
                 <Trash2 size={18} color={c.muted} />
               </Pressable>
             )}
           </View>
 
           <View
-            style={[
-              styles.searchRow,
-              { backgroundColor: c.deep, borderColor: c.line },
-            ]}
+            style={[styles.searchRow, c.raised]}
           >
             <Search size={15} color={c.muted} />
             <TextInput
               value={search}
               onChangeText={setSearch}
-              placeholder="Search Tunnel history…"
+              accessibilityLabel="Search Tunnel history"
+              placeholder="Search history…"
               placeholderTextColor={c.muted}
               style={[styles.searchInput, { color: c.ink }]}
             />
@@ -435,12 +422,19 @@ export default function MobileTunnelView({
             data={filtered}
             keyExtractor={(item) => item.id}
             contentContainerStyle={styles.listContent}
+            keyboardShouldPersistTaps="handled"
             ListEmptyComponent={
-              <Text style={[styles.empty, { color: c.muted }]}>
-                No Tunnel transfers yet.
+              <Text style={[styles.empty, c.clearing, { color: c.muted }]}>
+                {search.trim()
+                  ? "Nothing matches your search."
+                  : filter === "received"
+                    ? "Nothing received yet."
+                    : filter === "sent"
+                      ? "Nothing sent yet."
+                      : "Nothing here yet."}
               </Text>
             }
-            renderItem={({ item }) => {
+            renderItem={({ item, index }) => {
               const photos = (item.attachments ?? []).filter((a) =>
                 a.mimeType.startsWith("image/"),
               );
@@ -452,46 +446,10 @@ export default function MobileTunnelView({
                 <View
                   style={[
                     styles.historyCard,
-                    { backgroundColor: c.paper, borderColor: c.line },
+                    { backgroundColor: c.paper, borderColor: c.hairline },
+                    { boxShadow: index === 0 && !search.trim() ? c.shadowLift : c.shadowTap },
                   ]}
                 >
-                  <View style={styles.cardTop}>
-                    <View style={styles.metaRow}>
-                      {item.direction === "received" ? (
-                        <ArrowDownLeft size={14} color={c.primary} />
-                      ) : (
-                        <ArrowUpRight size={14} color={c.muted} />
-                      )}
-                      <Text style={[styles.meta, { color: c.muted }]}>
-                        {item.peer} ·{" "}
-                        {new Date(item.createdAt).toLocaleTimeString([], {
-                          hour: "numeric",
-                          minute: "2-digit",
-                        })}
-                        {item.savePathAlias ? ` · /${item.savePathAlias}` : ""}
-                        {item.status === "failed" ? " · Failed" : ""}
-                      </Text>
-                    </View>
-                    <View style={styles.iconActions}>
-                      {item.direction === "sent" && item.status === "failed" && (
-                        <Pressable onPress={() => void onRetry(item)} hitSlop={8}>
-                          <RefreshCw size={16} color={c.primary} />
-                        </Pressable>
-                      )}
-                      {Boolean(item.text) && (
-                        <Pressable
-                          onPress={async () => {
-                            await Clipboard.setStringAsync(item.text);
-                            onNotify("Copied.");
-                          }}
-                          hitSlop={8}
-                        >
-                          <Copy size={16} color={c.muted} />
-                        </Pressable>
-                      )}
-                    </View>
-                  </View>
-
                   {Boolean(item.text) && (
                     <Text selectable style={[styles.bodyText, { color: c.ink }]}>
                       {item.text}
@@ -510,10 +468,7 @@ export default function MobileTunnelView({
                   {files.length > 0 && (
                     <View style={styles.attList}>
                       {files.map((att, idx) => (
-                        <View
-                          key={`${item.id}-${idx}`}
-                          style={[styles.fileRow, { backgroundColor: c.inset }]}
-                        >
+                        <View key={`${item.id}-${idx}`} style={styles.fileRow}>
                           <Paperclip size={14} color={c.muted} />
                           <Text
                             style={[styles.fileName, { color: c.ink }]}
@@ -522,7 +477,9 @@ export default function MobileTunnelView({
                             {att.name}
                           </Text>
                           <Pressable
-                            hitSlop={8}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Save ${att.name}`}
+                            style={styles.iconBtn}
                             onPress={async () => {
                               try {
                                 await saveFile(att);
@@ -534,10 +491,12 @@ export default function MobileTunnelView({
                               }
                             }}
                           >
-                            <Download size={16} color={c.primary} />
+                            <Download size={16} color={c.muted} />
                           </Pressable>
                           <Pressable
-                            hitSlop={8}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Share ${att.name}`}
+                            style={styles.iconBtn}
                             onPress={() =>
                               void shareFile(att).catch((e) =>
                                 onNotify(
@@ -552,6 +511,43 @@ export default function MobileTunnelView({
                       ))}
                     </View>
                   )}
+
+                  <View style={styles.cardFoot}>
+                    <Text style={[styles.meta, { color: c.muted }]} numberOfLines={1}>
+                      {item.direction === "received" ? "From" : "To"} {item.peer}
+                      {item.savePathAlias ? ` /${item.savePathAlias}` : ""}
+                      {"   "}
+                      {formatWhen(item.createdAt)}
+                      {item.status === "pending" ? "   Sending…" : ""}
+                      {item.status === "failed" && (
+                        <Text style={{ color: c.error }}>{"   Not delivered"}</Text>
+                      )}
+                    </Text>
+                    {item.direction === "sent" && item.status === "failed" && (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Send again"
+                        onPress={() => void onRetry(item)}
+                        style={styles.iconBtn}
+                      >
+                        <RefreshCw size={16} color={c.ink} />
+                      </Pressable>
+                    )}
+                    {Boolean(item.text) && (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Copy text"
+                        onPress={() =>
+                          void Clipboard.setStringAsync(item.text)
+                            .then(() => onNotify("Copied."))
+                            .catch(() => onNotify("Could not copy."))
+                        }
+                        style={styles.iconBtn}
+                      >
+                        <Copy size={16} color={c.muted} />
+                      </Pressable>
+                    )}
+                  </View>
                 </View>
               );
             }}
@@ -571,32 +567,29 @@ export default function MobileTunnelView({
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, paddingHorizontal: 14, gap: 10, paddingBottom: 10 },
-  subSwitch: { flexDirection: "row", padding: 4, borderRadius: 12 },
-  subBtn: { flex: 1, paddingVertical: 8, borderRadius: 9, alignItems: "center" },
-  subText: { fontSize: 13.5, fontFamily: "DMSans_600SemiBold" },
+  container: { flex: 1, paddingHorizontal: 14, paddingTop: 12, gap: 10, paddingBottom: 12 },
   composeWrap: { flex: 1, gap: 10 },
-  chipsRow: { gap: 8, paddingVertical: 2 },
+  // Reaches the screen edges, so no shadow is cut off.
+  chips: { flexGrow: 0, marginHorizontal: -14, marginVertical: -8 },
+  chipsRow: { gap: 8, paddingHorizontal: 14, paddingVertical: 10 },
   destChip: {
     flexDirection: "row",
     alignItems: "center",
     gap: 7,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingHorizontal: 14,
+    minHeight: 40,
     borderRadius: 999,
-    borderWidth: 1,
   },
-  dot: { width: 8, height: 8, borderRadius: 4 },
+  dot: { width: 7, height: 7, borderRadius: 4 },
   destText: { fontSize: 13.5, fontFamily: "DMSans_600SemiBold" },
   railStage: { flex: 1, gap: 10 },
   composerCol: { flex: 1, gap: 10 },
   composerCard: {
     flex: 1,
     position: "relative",
-    borderRadius: 22,
+    borderRadius: 28,
     borderWidth: 1,
-    overflow: "hidden",
-    padding: 14,
+    padding: 20,
   },
   emptyLogoWrap: {
     position: "absolute",
@@ -610,14 +603,14 @@ const styles = StyleSheet.create({
   emptyLogoImg: {
     width: 104,
     height: 104,
-    borderRadius: 24,
-    opacity: 0.24,
+    borderRadius: 25,
   },
   stackWrap: { alignItems: "center", paddingBottom: 10 },
   input: {
     flex: 1,
-    fontSize: 16,
-    lineHeight: 24,
+    padding: 0,
+    fontSize: 18,
+    lineHeight: 27,
     fontFamily: "DMSans_400Regular",
   },
   attRow: { paddingTop: 8, gap: 8 },
@@ -630,18 +623,24 @@ const styles = StyleSheet.create({
     borderRadius: 10,
   },
   attName: { maxWidth: 130, fontSize: 12.5, fontFamily: "DMSans_500Medium" },
-  actionRow: { flexDirection: "row", gap: 8 },
-  actionBtn: {
-    flex: 1,
+  actionRow: {
+    flexDirection: "row",
+    justifyContent: "space-around",
+    alignItems: "center",
     height: 60,
-    borderRadius: 16,
+    borderRadius: 30,
     borderWidth: 1,
+  },
+  actionBtn: {
+    width: 58,
+    height: 46,
+    borderRadius: 23,
     alignItems: "center",
     justifyContent: "center",
   },
   underBtn: {
-    height: 54,
-    borderRadius: 16,
+    height: 60,
+    borderRadius: 30,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -654,27 +653,29 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    paddingHorizontal: 12,
-    borderRadius: 12,
-    borderWidth: 1,
-    height: 42,
+    paddingHorizontal: 16,
+    borderRadius: 24,
+    height: 48,
   },
-  searchInput: { flex: 1, fontSize: 14, fontFamily: "DMSans_400Regular" },
-  listContent: { gap: 10, paddingBottom: 24 },
-  empty: { textAlign: "center", paddingTop: 40, fontSize: 14.5, fontFamily: "DMSans_400Regular" },
-  historyCard: { borderRadius: 16, borderWidth: 1, padding: 14, gap: 9 },
-  cardTop: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  metaRow: { flexDirection: "row", alignItems: "center", gap: 6, flex: 1 },
-  meta: { fontSize: 12, fontFamily: "DMSans_400Regular" },
-  iconActions: { flexDirection: "row", gap: 12 },
-  bodyText: { fontSize: 15, lineHeight: 22, fontFamily: "DMSans_400Regular" },
-  attList: { gap: 6 },
+  searchInput: { flex: 1, fontSize: 15.5, fontFamily: "DMSans_400Regular" },
+  listContent: { gap: 12, paddingTop: 4, paddingBottom: 24 },
+  empty: { ...type.empty, alignSelf: "center", paddingHorizontal: 8, marginTop: 96 },
+  historyCard: {
+    borderRadius: 22,
+    borderWidth: 1,
+    paddingHorizontal: 18,
+    paddingTop: 15,
+    paddingBottom: 5,
+  },
+  cardFoot: { flexDirection: "row", alignItems: "center", minHeight: 40, marginRight: -10 },
+  meta: { flex: 1, fontSize: 12.5, fontFamily: "DMSans_400Regular" },
+  iconBtn: { width: 40, height: 40, alignItems: "center", justifyContent: "center" },
+  bodyText: { fontSize: 16, lineHeight: 24, fontFamily: "DMSans_400Regular" },
+  attList: { marginRight: -10 },
   fileRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
-    padding: 9,
-    borderRadius: 10,
+    gap: 8,
   },
-  fileName: { flex: 1, fontSize: 13, fontFamily: "DMSans_500Medium" },
+  fileName: { flex: 1, fontSize: 14.5, fontFamily: "DMSans_500Medium" },
 });

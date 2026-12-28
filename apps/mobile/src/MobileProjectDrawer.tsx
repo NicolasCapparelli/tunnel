@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   AccessibilityInfo,
   Alert,
   Animated,
   Dimensions,
   Easing,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -19,29 +18,55 @@ import * as Haptics from "expo-haptics";
 import {
   ChevronDown,
   ChevronRight,
-  GripVertical,
   ListPlus,
   Lock,
   LockOpen,
   MoreHorizontal,
   Plus,
   Sparkles,
-  X,
 } from "lucide-react-native";
-import { useAuroraTokens, nativeColor } from "@aurora/react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   buildProjectTree,
+  collectDescendantProjectIds,
   type ProjectRecord,
   type ProjectTreeNode,
   type SidebarGroupRecord,
 } from "@quanta/shared/quanta";
 import {
+  buildGroupReorderIds,
   buildProjectDropCommand,
   canDropProjectOnTarget,
   resolveSidebarDrop,
   type ResolvedSidebarDrop,
   type SidebarDropRect,
 } from "@quanta/shared/sidebar-dnd";
+import { useColors } from "./colors";
+import { type } from "./type";
+import {
+  Dialog,
+  DialogActions,
+  DialogScroll,
+  MenuDialog,
+  NameDialog,
+  dialogStyles,
+  useSubmit,
+  type Change,
+  type MenuAction,
+} from "./Dialog";
+import { saveLocal } from "./storage";
+
+const COLLAPSED_KEY = "quanta-drawer-collapsed";
+const toggled = (set: ReadonlySet<string>, id: string) => {
+  const next = new Set(set);
+  if (!next.delete(id)) next.add(id);
+  return next;
+};
+const without = (set: ReadonlySet<string>, id: string) => {
+  const next = new Set(set);
+  next.delete(id);
+  return next;
+};
 
 type FlatRow =
   | { kind: "ungrouped-header"; key: string }
@@ -49,8 +74,19 @@ type FlatRow =
   | { kind: "group-empty"; key: string; group: SidebarGroupRecord }
   | { kind: "project"; key: string; node: ProjectTreeNode };
 
+type Dragging =
+  | { kind: "project"; id: string; name: string; node: ProjectTreeNode }
+  | { kind: "group"; id: string; name: string; group: SidebarGroupRecord };
+
+const SLIDE_IN = Easing.bezier(0.2, 0, 0, 1);
+const SLIDE_OUT = Easing.bezier(0.4, 0, 0.6, 1);
+/** Near an edge of the list, a drag scrolls it. */
+const EDGE = 52;
+
 interface MobileProjectDrawerProps {
   visible: boolean;
+  /** The system navigation bar, which the drawer runs behind. */
+  bottomInset: number;
   side: "left" | "right";
   projects: readonly ProjectRecord[];
   sidebarGroups: readonly SidebarGroupRecord[];
@@ -60,45 +96,67 @@ interface MobileProjectDrawerProps {
     | { kind: "project"; projectId: string };
   unlockedProjectIds?: ReadonlySet<string>;
   onClose: () => void;
+  /** The drawer has finished sliding out. */
+  onClosed: () => void;
   onSelectSingularity: () => void;
   onSelectProject: (projectId: string) => void;
   onCreateProject: (
     name: string,
     parentId: string | null,
     groupId?: string | null,
-  ) => Promise<void>;
+  ) => Change;
   onCreateSection: (
     projectId: string,
     name: string,
     options?: { universal?: boolean },
-  ) => Promise<void>;
+  ) => Change;
   onSetProjectLock?: (
     projectId: string,
     options: { locked: boolean; passphrase?: string },
-  ) => Promise<void>;
-  onRenameProject: (projectId: string, name: string) => Promise<void>;
-  onMoveProject: (projectId: string, newParentId: string | null) => Promise<void>;
+  ) => Change;
+  onRenameProject: (projectId: string, name: string) => Change;
+  onMoveProject: (projectId: string, newParentId: string | null) => Change;
   onArrangeProject: (options: {
     projectId: string;
     parentId: string | null;
     groupId: string | null;
     beforeProjectId?: string | null;
     afterProjectId?: string | null;
-  }) => Promise<void>;
-  onDeleteProject: (projectId: string) => Promise<void>;
-  onCreateSidebarGroup: (name: string) => Promise<void>;
-  onRenameSidebarGroup: (groupId: string, name: string) => Promise<void>;
-  onDeleteSidebarGroup: (groupId: string) => Promise<void>;
+  }) => Change;
+  onDeleteProject: (projectId: string) => Change;
+  onCreateSidebarGroup: (name: string) => Change;
+  onRenameSidebarGroup: (groupId: string, name: string) => Change;
+  onDeleteSidebarGroup: (groupId: string) => Change;
+  onReorderSidebarGroups: (orderedIds: string[]) => Change;
 }
 
-export default function MobileProjectDrawer({
+/**
+ * The project drawer. It stays mounted off-screen, so opening it only moves it: nothing is
+ * built while it slides. While closed it re-renders only for what it lists.
+ */
+const MobileProjectDrawer = memo(
+  ProjectDrawer,
+  (prev, next) =>
+    !prev.visible &&
+    !next.visible &&
+    prev.projects === next.projects &&
+    prev.sidebarGroups === next.sidebarGroups &&
+    prev.side === next.side &&
+    prev.bottomInset === next.bottomInset &&
+    prev.unlockedProjectIds === next.unlockedProjectIds,
+);
+export default MobileProjectDrawer;
+
+function ProjectDrawer({
   visible,
+  bottomInset,
   side,
   projects,
   sidebarGroups,
   activeSelection,
   unlockedProjectIds,
   onClose,
+  onClosed,
   onSelectSingularity,
   onSelectProject,
   onCreateProject,
@@ -111,19 +169,9 @@ export default function MobileProjectDrawer({
   onCreateSidebarGroup,
   onRenameSidebarGroup,
   onDeleteSidebarGroup,
+  onReorderSidebarGroups,
 }: MobileProjectDrawerProps) {
-  const tokens = useAuroraTokens();
-  const c = {
-    paper: nativeColor(tokens.surfaceContainer),
-    deep: nativeColor(tokens.surfaceContainerLow),
-    inset: nativeColor(tokens.surfaceContainerHighest),
-    ink: nativeColor(tokens.onSurface),
-    muted: nativeColor(tokens.onSurfaceVariant),
-    primary: nativeColor(tokens.primary),
-    onPrimary: nativeColor(tokens.onPrimary),
-    line: nativeColor(tokens.outlineVariant),
-    error: nativeColor(tokens.error),
-  };
+  const c = useColors();
 
   const { roots, flat } = useMemo(() => buildProjectTree(projects), [projects]);
   const sortedGroups = useMemo(
@@ -138,29 +186,39 @@ export default function MobileProjectDrawer({
     [sortedGroups],
   );
 
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
-  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
-  const [createModal, setCreateModal] = useState<{
-    kind: "project" | "section" | "group";
-    parentId: string | null;
-    groupId?: string | null;
-    projectId?: string;
-    label: string;
-  } | null>(null);
-  const [nameInput, setNameInput] = useState("");
-  const [sectionUniversal, setSectionUniversal] = useState(false);
-  const [actionNode, setActionNode] = useState<ProjectTreeNode | null>(null);
-  const [actionGroup, setActionGroup] = useState<SidebarGroupRecord | null>(null);
-  const [renameTarget, setRenameTarget] = useState<{
-    kind: "project" | "group";
-    id: string;
-  } | null>(null);
-  const [moveTarget, setMoveTarget] = useState<ProjectRecord | null>(null);
-  const [lockTarget, setLockTarget] = useState<ProjectRecord | null>(null);
-  const [lockPass, setLockPass] = useState("");
+  // Project and sidebar-section ids that are folded shut, kept between launches.
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  const collapsedLoaded = useRef(false);
+  useEffect(() => {
+    void AsyncStorage.getItem(COLLAPSED_KEY)
+      .then((raw) => {
+        const ids: unknown = JSON.parse(raw ?? "[]");
+        if (Array.isArray(ids)) setCollapsed((prev) => new Set([...prev, ...ids]));
+      })
+      .catch(() => {})
+      .finally(() => {
+        collapsedLoaded.current = true;
+      });
+  }, []);
+  useEffect(() => {
+    if (collapsedLoaded.current)
+      void saveLocal(COLLAPSED_KEY, [...collapsed]).catch(() => {});
+  }, [collapsed]);
 
-  // Smooth native-driver slide-in / slide-out drawer animation
-  const [mounted, setMounted] = useState(visible);
+  const [menu, setMenu] = useState<{ title: string; actions: MenuAction[] } | null>(null);
+  const [naming, setNaming] = useState<{
+    title: string;
+    label: string;
+    placeholder: string;
+    initial?: string;
+    onSubmit: (name: string) => Change;
+  } | null>(null);
+  const [creatingSectionFor, setCreatingSectionFor] = useState<ProjectRecord | null>(
+    null,
+  );
+  const [lockTarget, setLockTarget] = useState<ProjectRecord | null>(null);
+  const [moveTarget, setMoveTarget] = useState<ProjectRecord | null>(null);
+
   const [reduceMotion, setReduceMotion] = useState(false);
   const [sheetWidth, setSheetWidth] = useState(() =>
     Math.min(Math.round(Dimensions.get("window").width * 0.82), 332),
@@ -174,9 +232,8 @@ export default function MobileProjectDrawer({
         if (active) setReduceMotion(Boolean(enabled));
       })
       .catch(() => {});
-    const sub = AccessibilityInfo.addEventListener(
-      "reduceMotionChanged",
-      (enabled) => setReduceMotion(Boolean(enabled)),
+    const sub = AccessibilityInfo.addEventListener("reduceMotionChanged", (enabled) =>
+      setReduceMotion(Boolean(enabled)),
     );
     return () => {
       active = false;
@@ -184,45 +241,53 @@ export default function MobileProjectDrawer({
     };
   }, []);
 
+  const wasVisible = useRef(visible);
+  const closedRef = useRef(onClosed);
+  closedRef.current = onClosed;
+  const slideTo = (open: boolean) =>
+    Animated.timing(progress, {
+      toValue: open ? 1 : 0,
+      duration: reduceMotion ? 0 : open ? 320 : 240,
+      easing: open ? SLIDE_IN : SLIDE_OUT,
+      useNativeDriver: true,
+    }).start(({ finished }) => {
+      if (finished && !open) closedRef.current();
+    });
   useEffect(() => {
-    if (visible) {
-      setMounted(true);
-      Animated.timing(progress, {
-        toValue: 1,
-        duration: reduceMotion ? 0 : 250,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      }).start();
-    } else if (mounted) {
-      Animated.timing(progress, {
-        toValue: 0,
-        duration: reduceMotion ? 0 : 210,
-        easing: Easing.in(Easing.cubic),
-        useNativeDriver: true,
-      }).start(({ finished }) => {
-        if (finished) setMounted(false);
-      });
-    }
-  }, [visible, mounted, reduceMotion, progress]);
+    if (visible === wasVisible.current) return;
+    wasVisible.current = visible;
+    // Two frames let the page behind settle first, so its work never lands mid-slide.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => slideTo(visible));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [visible]);
 
+  const closedX = (side === "left" ? -1 : 1) * (sheetWidth + 24); // Clear of its own shadow.
   const sheetTranslateX = progress.interpolate({
     inputRange: [0, 1],
-    outputRange: [side === "left" ? -sheetWidth : sheetWidth, 0],
+    outputRange: [closedX, 0],
   });
 
-  // Touch drag-and-drop state + synchronous refs for capture-phase responder reliability
-  const [draggingNode, setDraggingNode] = useState<ProjectTreeNode | null>(null);
-  const [dragPageY, setDragPageY] = useState(0);
+  // Drag-and-drop, and swiping the drawer shut. Refs, because the responder can't wait for state.
+  const [dragging, setDragging] = useState<Dragging | null>(null);
   const [dropTarget, setDropTarget] = useState<ResolvedSidebarDrop | null>(null);
-  const draggingNodeRef = useRef<ProjectTreeNode | null>(null);
+  const draggingRef = useRef<Dragging | null>(null);
   const dropTargetRef = useRef<ResolvedSidebarDrop | null>(null);
+  /** The finger has moved since the long press, so the sheet now owns the touch. */
+  const sheetHasDragRef = useRef(false);
+  const touchRef = useRef({ startX: 0, startY: 0, x: 0, y: 0, at: 0, speed: 0 });
+  const swipingRef = useRef(false);
+  const ghostY = useRef(new Animated.Value(0)).current;
+  const autoScroll = useRef<ReturnType<typeof setInterval> | null>(null);
+  const scrollRef = useRef<ScrollView | null>(null);
 
   const scrollViewRef = useRef<View | null>(null);
   const scrollTopPageYRef = useRef(0);
+  const viewportHeightRef = useRef(0);
+  const contentHeightRef = useRef(0);
   const scrollOffsetRef = useRef(0);
-  const rowLayoutsRef = useRef<Map<string, { y: number; height: number }>>(
-    new Map(),
-  );
+  const rowLayoutsRef = useRef<Map<string, { y: number; height: number }>>(new Map());
 
   // Build flat ordered rows for rendering & exact drag hit-testing
   const rows = useMemo<FlatRow[]>(() => {
@@ -241,7 +306,7 @@ export default function MobileProjectDrawer({
 
     for (const grp of sortedGroups) {
       out.push({ kind: "group-header", key: `g:${grp.id}`, group: grp });
-      if (!collapsedGroups.has(grp.id)) {
+      if (!collapsed.has(grp.id)) {
         const grpRoots = roots.filter((n) => n.project.groupId === grp.id);
         if (grpRoots.length === 0) {
           out.push({ kind: "group-empty", key: `ge:${grp.id}`, group: grp });
@@ -251,142 +316,372 @@ export default function MobileProjectDrawer({
       }
     }
     return out;
-  }, [roots, sortedGroups, validGroupIds, collapsed, collapsedGroups]);
+  }, [roots, sortedGroups, validGroupIds, collapsed]);
 
-  const toggle = (id: string) =>
-    setCollapsed((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  const toggle = (id: string) => setCollapsed((prev) => toggled(prev, id));
 
-  const toggleGroup = (id: string) =>
-    setCollapsedGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-
-  const canDropOn = (dragId: string, targetId: string) =>
-    canDropProjectOnTarget(dragId, targetId, projects);
-
-  const resolveDropAtPageY = (
-    pageY: number,
-    dragNode: ProjectTreeNode,
-  ): ResolvedSidebarDrop | null => {
-    const contentY = pageY - scrollTopPageYRef.current + scrollOffsetRef.current;
-    const rects: SidebarDropRect[] = [];
-    for (const row of rows) {
+  const dropRects = (): SidebarDropRect[] =>
+    rows.flatMap((row): SidebarDropRect[] => {
       const rect = rowLayoutsRef.current.get(row.key);
-      if (!rect) continue;
-      const top = rect.y;
-      const bottom = rect.y + rect.height;
-      if (row.kind === "ungrouped-header") {
-        rects.push({ kind: "ungrouped", top, bottom });
-      } else if (row.kind === "group-header" || row.kind === "group-empty") {
-        rects.push({
-          kind: "group",
-          groupId: row.group.id,
-          groupName: row.group.name,
-          top,
-          bottom,
-        });
-      } else if (row.kind === "project") {
-        rects.push({
-          kind: "project",
-          project: row.node.project,
-          top,
-          bottom,
-        });
-      }
-    }
-    return resolveSidebarDrop({
-      pointerY: contentY,
-      dragging: { kind: "project", projectId: dragNode.project.id },
-      rects,
+      if (!rect) return [];
+      const span = { top: rect.y, bottom: rect.y + rect.height };
+      if (row.kind === "ungrouped-header") return [{ kind: "ungrouped", ...span }];
+      if (row.kind === "project")
+        return [{ kind: "project", project: row.node.project, ...span }];
+      return [
+        { kind: "group", groupId: row.group.id, groupName: row.group.name, ...span },
+      ];
+    });
+
+  const updateDrop = () => {
+    const dragged = draggingRef.current;
+    if (!dragged) return;
+    const next = resolveSidebarDrop({
+      pointerY: touchRef.current.y - scrollTopPageYRef.current + scrollOffsetRef.current,
+      dragging:
+        dragged.kind === "project"
+          ? { kind: "project", projectId: dragged.id }
+          : { kind: "group", groupId: dragged.id },
+      rects: dropRects(),
       allProjects: projects,
     });
+    if (dropKey(next) === dropKey(dropTargetRef.current)) return;
+    dropTargetRef.current = next;
+    setDropTarget(next);
+    if (next) void Haptics.selectionAsync().catch(() => {});
   };
 
-  const startDrag = (node: ProjectTreeNode, e: GestureResponderEvent) => {
-    const pageY = e.nativeEvent.pageY;
-    draggingNodeRef.current = node;
-    setDraggingNode(node);
-    setDragPageY(pageY);
+  const placeGhost = () =>
+    ghostY.setValue(touchRef.current.y - scrollTopPageYRef.current - 26);
+
+  const startDrag = (item: Dragging, e: GestureResponderEvent) => {
+    const { pageX, pageY } = e.nativeEvent;
+    touchRef.current = {
+      ...touchRef.current,
+      startX: pageX,
+      startY: pageY,
+      x: pageX,
+      y: pageY,
+    };
+    draggingRef.current = item;
+    sheetHasDragRef.current = false;
+    setDragging(item);
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     scrollViewRef.current?.measureInWindow((_x, y) => {
       scrollTopPageYRef.current = y;
-      if (!draggingNodeRef.current) return;
-      const next = resolveDropAtPageY(pageY, node);
-      dropTargetRef.current = next;
-      setDropTarget(next);
+      placeGhost();
     });
   };
 
-  const moveDrag = (e: GestureResponderEvent) => {
-    const dragged = draggingNodeRef.current;
-    if (!dragged) return;
-    const pageY = e.nativeEvent.pageY;
-    setDragPageY(pageY);
-    const next = resolveDropAtPageY(pageY, dragged);
-    dropTargetRef.current = next;
-    setDropTarget(next);
+  /**
+   * Whether the sheet takes the touch from the row under it. A finger never holds perfectly
+   * still, so a long press only becomes a drag past a few points.
+   */
+  const takesTouch = (e: GestureResponderEvent) => {
+    const { pageX, pageY } = e.nativeEvent;
+    const { startX, startY } = touchRef.current;
+    if (draggingRef.current) return Math.abs(pageY - startY) > 8;
+    const outward = (pageX - startX) * (side === "left" ? -1 : 1);
+    return outward > 14 && outward > Math.abs(pageY - startY) * 2;
+  };
+
+  const moveTouch = (e: GestureResponderEvent) => {
+    const { pageX, pageY } = e.nativeEvent;
+    const touch = touchRef.current;
+    const now = Date.now();
+    if (swipingRef.current) {
+      const direction = side === "left" ? -1 : 1;
+      const step = ((pageX - touch.x) * direction) / Math.max(1, now - touch.at);
+      touchRef.current = { ...touch, x: pageX, y: pageY, at: now, speed: step };
+      const outward = Math.max(0, (pageX - touch.startX) * direction);
+      progress.setValue(Math.max(0, 1 - outward / sheetWidth));
+      return;
+    }
+    if (!draggingRef.current) return;
+    touchRef.current = { ...touch, x: pageX, y: pageY, at: now };
+    placeGhost();
+    updateDrop();
+    const within = pageY - scrollTopPageYRef.current;
+    const pull = within < EDGE ? -1 : within > viewportHeightRef.current - EDGE ? 1 : 0;
+    if (!pull) stopAutoScroll();
+    else if (!autoScroll.current)
+      autoScroll.current = setInterval(() => {
+        const max = Math.max(0, contentHeightRef.current - viewportHeightRef.current);
+        const y = touchRef.current.y - scrollTopPageYRef.current;
+        const way = y < EDGE ? -7 : 7;
+        const next = Math.max(0, Math.min(max, scrollOffsetRef.current + way));
+        if (next === scrollOffsetRef.current) return;
+        scrollOffsetRef.current = next;
+        scrollRef.current?.scrollTo({ y: next, animated: false });
+        updateDrop();
+      }, 16);
+  };
+
+  const stopAutoScroll = () => {
+    if (autoScroll.current) clearInterval(autoScroll.current);
+    autoScroll.current = null;
+  };
+  useEffect(() => stopAutoScroll, []);
+
+  const clearDrag = () => {
+    stopAutoScroll();
+    draggingRef.current = null;
+    dropTargetRef.current = null;
+    setDragging(null);
+    setDropTarget(null);
+  };
+
+  const releaseTouch = () => {
+    if (swipingRef.current) {
+      swipingRef.current = false;
+      const { startX, x, speed } = touchRef.current;
+      const outward = (x - startX) * (side === "left" ? -1 : 1);
+      if (speed > 0.5 || (outward > sheetWidth * 0.35 && speed > -0.2)) onClose();
+      else slideTo(true);
+      return;
+    }
+    void endDrag();
   };
 
   const endDrag = async () => {
-    const dragged = draggingNodeRef.current;
+    const dragged = draggingRef.current;
     const target = dropTargetRef.current;
-    draggingNodeRef.current = null;
-    dropTargetRef.current = null;
-    setDraggingNode(null);
-    setDropTarget(null);
-    if (!dragged || !target || target.kind === "reorder-group") return;
+    clearDrag();
+    if (!dragged || !target) return;
 
-    const cmd = buildProjectDropCommand({
-      draggedProjectId: dragged.project.id,
-      drop: target,
-      validGroupIds,
-    });
-    await onArrangeProject(cmd);
-    if (target.kind === "group" && target.groupId) {
-      setCollapsedGroups((prev) => {
-        const next = new Set(prev);
-        next.delete(target.groupId!);
-        return next;
-      });
-    } else if (target.kind === "project" && target.position === "inside") {
-      setCollapsed((prev) => {
-        const next = new Set(prev);
-        next.delete(target.targetProject.id);
-        return next;
-      });
+    if (dragged.kind === "group") {
+      if (target.kind !== "reorder-group") return;
+      if (await moveGroup(dragged.id, target.targetGroupId, target.position))
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      return;
     }
+    if (target.kind === "reorder-group") return;
+
+    const moved = await onArrangeProject(
+      buildProjectDropCommand({
+        draggedProjectId: dragged.id,
+        drop: target,
+        validGroupIds,
+      }),
+    );
+    if (!moved) return;
+    // Open whatever it landed in, so the project stays in sight.
+    const opened =
+      target.kind === "group"
+        ? target.groupId
+        : target.position === "inside"
+          ? target.targetProject.id
+          : null;
+    if (opened) setCollapsed((prev) => without(prev, opened));
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
   };
 
+  const moveGroup = (
+    draggedGroupId: string,
+    targetGroupId: string,
+    position: "before" | "after",
+  ): Change => {
+    const ids = buildGroupReorderIds({
+      draggedGroupId,
+      targetGroupId,
+      position,
+      sortedGroups,
+    });
+    return ids ? onReorderSidebarGroups(ids) : Promise.resolve(false);
+  };
+
+  /** Where the line goes while a section is dragged: always between two whole sections. */
+  const sectionLineY = () => {
+    if (dropTarget?.kind !== "reorder-group") return null;
+    if (dropTarget.position === "after") {
+      const last = rowLayoutsRef.current.get(rows[rows.length - 1].key);
+      return last ? last.y + last.height + 4 : null;
+    }
+    const header = rowLayoutsRef.current.get(`g:${dropTarget.targetGroupId}`);
+    return header ? header.y - 7 : null;
+  };
+  const lineY = sectionLineY();
+
+  const nameProject = (
+    title: string,
+    parentId: string | null,
+    groupId: string | null = null,
+  ) =>
+    setNaming({
+      title,
+      label: "Create",
+      placeholder: "Project name",
+      onSubmit: async (name) => {
+        const created = await onCreateProject(name, parentId, groupId);
+        if (created) onClose(); // The new project opens behind the drawer.
+        return created;
+      },
+    });
+
+  const openProjectMenu = ({ project, fullPath }: ProjectTreeNode) =>
+    setMenu({
+      title: fullPath,
+      actions: [
+        {
+          label: "New subproject",
+          onPress: () => nameProject(`New project inside ${project.name}`, project.id),
+        },
+        {
+          label: "New section",
+          onPress: () => setCreatingSectionFor(project),
+        },
+        ...(onSetProjectLock
+          ? [
+              {
+                label: project.locked ? "Lock settings…" : "Lock project…",
+                onPress: () => setLockTarget(project),
+              },
+            ]
+          : []),
+        {
+          label: "Rename",
+          onPress: () =>
+            setNaming({
+              title: "Rename project",
+              label: "Rename",
+              placeholder: "Project name",
+              initial: project.name,
+              onSubmit: (name) => onRenameProject(project.id, name),
+            }),
+        },
+        { label: "Move…", onPress: () => setMoveTarget(project) },
+        {
+          label: "Delete",
+          danger: true,
+          onPress: () =>
+            Alert.alert(
+              `Delete “${project.name}”?`,
+              "This also deletes its subprojects and any quanta that live only there, on all your synced devices.",
+              [
+                { text: "Cancel", style: "cancel" },
+                {
+                  text: "Delete",
+                  style: "destructive",
+                  onPress: () => void onDeleteProject(project.id),
+                },
+              ],
+            ),
+        },
+      ],
+    });
+
+  const openGroupMenu = (group: SidebarGroupRecord) => {
+    const index = sortedGroups.findIndex((g) => g.id === group.id);
+    const above = sortedGroups[index - 1];
+    const below = sortedGroups[index + 1];
+    setMenu({
+      title: group.name,
+      actions: [
+        {
+          label: "New project here",
+          onPress: () => nameProject(`New project in ${group.name}`, null, group.id),
+        },
+        {
+          label: "Rename section",
+          onPress: () =>
+            setNaming({
+              title: "Rename sidebar section",
+              label: "Rename",
+              placeholder: "Section name",
+              initial: group.name,
+              onSubmit: (name) => onRenameSidebarGroup(group.id, name),
+            }),
+        },
+        ...(above
+          ? [
+              {
+                label: "Move up",
+                onPress: () => void moveGroup(group.id, above.id, "before"),
+              },
+            ]
+          : []),
+        ...(below
+          ? [
+              {
+                label: "Move down",
+                onPress: () => void moveGroup(group.id, below.id, "after"),
+              },
+            ]
+          : []),
+        {
+          label: "Delete section",
+          danger: true,
+          onPress: () =>
+            Alert.alert(
+              `Delete section “${group.name}”?`,
+              "Its projects are kept and move to the top of the list.",
+              [
+                { text: "Cancel", style: "cancel" },
+                {
+                  text: "Delete",
+                  style: "destructive",
+                  onPress: () => void onDeleteSidebarGroup(group.id),
+                },
+              ],
+            ),
+        },
+      ],
+    });
+  };
+
+  /** Held without moving: there is no drag to finish, so offer the menu. */
+  const finishHold = (openMenu: () => void) => {
+    if (!draggingRef.current || sheetHasDragRef.current) return;
+    clearDrag();
+    openMenu();
+  };
+
+  const isLiftedGroup = (groupId: string) =>
+    dragging?.kind === "group" && dragging.id === groupId;
+  const liftedIds = useMemo(() => {
+    if (!dragging) return null;
+    if (dragging.kind === "project")
+      return new Set(collectDescendantProjectIds(dragging.id, projects));
+    return new Set(
+      projects
+        .filter((p) => !p.parentId && p.groupId === dragging.id)
+        .flatMap((p) => collectDescendantProjectIds(p.id, projects)),
+    );
+  }, [dragging, projects]);
+  /** Everything that travels with the drag fades where it was. */
+  const isLifted = (project: ProjectRecord) => Boolean(liftedIds?.has(project.id));
+
+  const moveChoice = (key: string, label: string, change: () => Change) => (
+    <Pressable
+      key={key}
+      accessibilityRole="button"
+      onPress={() => {
+        setMoveTarget(null);
+        void change();
+      }}
+      style={({ pressed }) => [dialogStyles.row, pressed && { backgroundColor: c.inset }]}
+    >
+      <Text style={[dialogStyles.rowText, { color: c.ink }]} numberOfLines={1}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+
   return (
-    <Modal
-      visible={mounted}
-      transparent
-      animationType="none"
-      statusBarTranslucent
-      onRequestClose={onClose}
+    <View
+      pointerEvents={visible ? "auto" : "none"}
+      importantForAccessibility={visible ? "yes" : "no-hide-descendants"}
+      accessibilityViewIsModal={visible}
+      style={[StyleSheet.absoluteFill, styles.overlay]}
     >
       <View
-        pointerEvents={visible ? "auto" : "none"}
         style={[
           styles.overlay,
           { flexDirection: side === "left" ? "row" : "row-reverse" },
         ]}
       >
         <Animated.View
-          style={[
-            StyleSheet.absoluteFill,
-            styles.backdrop,
-            { opacity: progress },
-          ]}
+          style={[StyleSheet.absoluteFill, styles.backdrop, { opacity: progress }]}
         >
           <Pressable
             accessibilityLabel="Close projects drawer"
@@ -396,6 +691,8 @@ export default function MobileProjectDrawer({
         </Animated.View>
 
         <Animated.View
+          renderToHardwareTextureAndroid
+          shouldRasterizeIOS
           onLayout={(e) => {
             const w = Math.round(e.nativeEvent.layout.width);
             if (w > 0 && w !== sheetWidth) setSheetWidth(w);
@@ -405,74 +702,69 @@ export default function MobileProjectDrawer({
             side === "left" ? styles.sheetLeft : styles.sheetRight,
             {
               backgroundColor: c.deep,
-              borderColor: c.line,
+              borderColor: c.hairline,
               transform: [{ translateX: sheetTranslateX }],
             },
           ]}
-          onMoveShouldSetResponderCapture={() => Boolean(draggingNodeRef.current)}
-          onStartShouldSetResponder={() => Boolean(draggingNodeRef.current)}
-          onMoveShouldSetResponder={() => Boolean(draggingNodeRef.current)}
-          onResponderMove={moveDrag}
-          onResponderRelease={() => void endDrag()}
+          onTouchStart={(e) => {
+            const { pageX, pageY } = e.nativeEvent;
+            touchRef.current = {
+              startX: pageX,
+              startY: pageY,
+              x: pageX,
+              y: pageY,
+              at: Date.now(),
+              speed: 0,
+            };
+          }}
+          onMoveShouldSetResponderCapture={takesTouch}
+          onResponderGrant={() => {
+            if (draggingRef.current) sheetHasDragRef.current = true;
+            else swipingRef.current = true;
+          }}
+          onResponderMove={moveTouch}
+          onResponderRelease={releaseTouch}
           onResponderTerminate={() => {
-            draggingNodeRef.current = null;
-            dropTargetRef.current = null;
-            setDraggingNode(null);
-            setDropTarget(null);
+            if (swipingRef.current) slideTo(true);
+            swipingRef.current = false;
+            clearDrag();
           }}
         >
-          <View style={[styles.header, { borderBottomColor: c.line }]}>
-            <Text style={[styles.title, { color: c.ink }]}>Quanta</Text>
-            <Pressable hitSlop={10} onPress={onClose}>
-              <X size={20} color={c.muted} />
-            </Pressable>
-          </View>
-
           <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: activeSelection.kind === "singularity" }}
             onPress={() => {
               onSelectSingularity();
               onClose();
             }}
             style={[
               styles.singularityBtn,
-              activeSelection.kind === "singularity" && {
-                backgroundColor: c.paper,
-              },
+              activeSelection.kind === "singularity" && { backgroundColor: c.inset },
             ]}
           >
-            <Sparkles
-              size={16}
-              color={
-                activeSelection.kind === "singularity" ? c.primary : c.ink
-              }
-            />
-            <Text
-              style={[
-                styles.rowName,
-                {
-                  color:
-                    activeSelection.kind === "singularity"
-                      ? c.primary
-                      : c.ink,
-                },
-              ]}
-            >
-              Singularity
-            </Text>
+            <Sparkles size={18} color={c.muted} strokeWidth={1.7} />
+            <Text style={[styles.rowName, { color: c.ink }]}>Singularity</Text>
           </Pressable>
 
           <View
             ref={scrollViewRef}
             style={{ flex: 1 }}
-            onLayout={() => {
+            onLayout={(e) => {
+              viewportHeightRef.current = e.nativeEvent.layout.height;
               scrollViewRef.current?.measureInWindow((_x, y) => {
                 scrollTopPageYRef.current = y;
               });
             }}
           >
             <ScrollView
+              ref={scrollRef}
               style={styles.scroll}
-              scrollEnabled={!draggingNode}
+              contentContainerStyle={{ paddingBottom: bottomInset + 24 }}
+              showsVerticalScrollIndicator={false}
+              onContentSizeChange={(_w, h) => {
+                contentHeightRef.current = h;
+              }}
+              scrollEnabled={!dragging}
               scrollEventThrottle={16}
               onScroll={(e) => {
                 scrollOffsetRef.current = e.nativeEvent.contentOffset.y;
@@ -494,44 +786,33 @@ export default function MobileProjectDrawer({
                       style={[
                         styles.sectionHeader,
                         isActiveDrop && {
-                          backgroundColor: c.paper,
+                          backgroundColor: c.inset,
                           borderColor: c.primary,
-                          borderWidth: 1,
                         },
                       ]}
                     >
-                      <Text style={[styles.sectionLabel, { color: c.muted }]}>
-                        PROJECTS
-                      </Text>
+                      <Text style={[type.heading, { color: c.ink }]}>Projects</Text>
                       <View style={styles.headerActionBtns}>
                         <Pressable
                           accessibilityLabel="New sidebar section"
                           hitSlop={10}
-                          onPress={() => {
-                            setNameInput("");
-                            setCreateModal({
-                              kind: "group",
-                              parentId: null,
-                              label: "New sidebar section",
-                            });
-                          }}
+                          onPress={() =>
+                            setNaming({
+                              title: "New sidebar section",
+                              label: "Create",
+                              placeholder: "Section name, such as Work",
+                              onSubmit: onCreateSidebarGroup,
+                            })
+                          }
                         >
-                          <ListPlus size={18} color={c.primary} />
+                          <ListPlus size={21} color={c.muted} strokeWidth={1.7} />
                         </Pressable>
                         <Pressable
                           accessibilityLabel="New project"
                           hitSlop={10}
-                          onPress={() => {
-                            setNameInput("");
-                            setCreateModal({
-                              kind: "project",
-                              parentId: null,
-                              groupId: null,
-                              label: "New project",
-                            });
-                          }}
+                          onPress={() => nameProject("New project", null)}
                         >
-                          <Plus size={18} color={c.primary} />
+                          <Plus size={22} color={c.muted} strokeWidth={1.7} />
                         </Pressable>
                       </View>
                     </View>
@@ -539,10 +820,9 @@ export default function MobileProjectDrawer({
                 }
 
                 if (row.kind === "group-header") {
-                  const isGrpCollapsed = collapsedGroups.has(row.group.id);
+                  const isGrpCollapsed = collapsed.has(row.group.id);
                   const isDropHere =
-                    dropTarget?.kind === "group" &&
-                    dropTarget.groupId === row.group.id;
+                    dropTarget?.kind === "group" && dropTarget.groupId === row.group.id;
                   return (
                     <View
                       key={row.key}
@@ -554,16 +834,31 @@ export default function MobileProjectDrawer({
                       }
                       style={[
                         styles.groupHeader,
+                        isLiftedGroup(row.group.id) && styles.lifted,
                         isDropHere && {
-                          backgroundColor: c.paper,
+                          backgroundColor: c.inset,
                           borderColor: c.primary,
-                          borderWidth: 1,
                         },
                       ]}
                     >
                       <Pressable
+                        accessibilityRole="button"
+                        accessibilityState={{ expanded: !isGrpCollapsed }}
                         style={styles.groupToggle}
-                        onPress={() => toggleGroup(row.group.id)}
+                        delayLongPress={240}
+                        onLongPress={(e) =>
+                          startDrag(
+                            {
+                              kind: "group",
+                              id: row.group.id,
+                              name: row.group.name,
+                              group: row.group,
+                            },
+                            e,
+                          )
+                        }
+                        onPressOut={() => finishHold(() => openGroupMenu(row.group))}
+                        onPress={() => toggle(row.group.id)}
                       >
                         <Text
                           style={[styles.groupTitle, { color: c.muted }]}
@@ -578,26 +873,12 @@ export default function MobileProjectDrawer({
                         )}
                       </Pressable>
                       <Pressable
-                        hitSlop={8}
-                        onPress={() => {
-                          setNameInput("");
-                          setCreateModal({
-                            kind: "project",
-                            parentId: null,
-                            groupId: row.group.id,
-                            label: `New project in ${row.group.name}`,
-                          });
-                        }}
+                        accessibilityRole="button"
+                        accessibilityLabel={`${row.group.name} options`}
+                        onPress={() => openGroupMenu(row.group)}
                         style={styles.moreBtn}
                       >
-                        <Plus size={15} color={c.muted} />
-                      </Pressable>
-                      <Pressable
-                        hitSlop={8}
-                        onPress={() => setActionGroup(row.group)}
-                        style={styles.moreBtn}
-                      >
-                        <MoreHorizontal size={15} color={c.muted} />
+                        <MoreHorizontal size={16} color={c.muted} />
                       </Pressable>
                     </View>
                   );
@@ -605,8 +886,7 @@ export default function MobileProjectDrawer({
 
                 if (row.kind === "group-empty") {
                   const isDropHere =
-                    dropTarget?.kind === "group" &&
-                    dropTarget.groupId === row.group.id;
+                    dropTarget?.kind === "group" && dropTarget.groupId === row.group.id;
                   return (
                     <View
                       key={row.key}
@@ -618,14 +898,19 @@ export default function MobileProjectDrawer({
                       }
                       style={[
                         styles.groupEmpty,
+                        isLiftedGroup(row.group.id) && styles.lifted,
                         {
-                          borderColor: isDropHere ? c.primary : c.line,
-                          backgroundColor: isDropHere ? c.paper : "transparent",
+                          borderColor: isDropHere
+                            ? c.primary
+                            : dragging?.kind === "project"
+                              ? c.line
+                              : "transparent",
+                          backgroundColor: isDropHere ? c.inset : "transparent",
                         },
                       ]}
                     >
                       <Text style={[styles.groupEmptyText, { color: c.muted }]}>
-                        Drag a project here
+                        {dragging?.kind === "project" ? "Drop it here" : "Nothing in here yet"}
                       </Text>
                     </View>
                   );
@@ -638,7 +923,7 @@ export default function MobileProjectDrawer({
                 const isActive =
                   activeSelection.kind === "project" &&
                   activeSelection.projectId === node.project.id;
-                const isBeingDragged = draggingNode?.project.id === node.project.id;
+                const isBeingDragged = isLifted(node.project);
                 const dropPos =
                   dropTarget?.kind === "project" &&
                   dropTarget.targetProject.id === node.project.id
@@ -665,64 +950,49 @@ export default function MobileProjectDrawer({
                             borderTopLeftRadius: 0,
                             borderBottomLeftRadius: 0,
                           }
-                        : { paddingLeft: 10 },
-                      isActive && { backgroundColor: c.paper },
-                      isBeingDragged && { opacity: 0.35 },
+                        : { paddingLeft: 12 },
+                      isActive && { backgroundColor: c.inset },
+                      isBeingDragged && styles.lifted,
                       dropPos === "inside" && {
-                        backgroundColor: c.paper,
+                        backgroundColor: c.inset,
                         borderColor: c.primary,
                         borderWidth: 1.5,
                       },
                     ]}
                   >
                     {dropPos === "before" && (
-                      <View
-                        style={[
-                          styles.dropBarTop,
-                          { backgroundColor: c.primary },
-                        ]}
-                      />
+                      <View style={[styles.dropBarTop, { backgroundColor: c.primary }]} />
                     )}
                     {dropPos === "after" && (
                       <View
-                        style={[
-                          styles.dropBarBottom,
-                          { backgroundColor: c.primary },
-                        ]}
+                        style={[styles.dropBarBottom, { backgroundColor: c.primary }]}
                       />
                     )}
 
-                    {hasKids && (
-                      <Pressable
-                        hitSlop={8}
-                        onPress={() => toggle(node.project.id)}
-                        style={styles.chevronBtn}
-                      >
-                        {isCollapsed ? (
-                          <ChevronRight size={15} color={c.muted} />
-                        ) : (
-                          <ChevronDown size={15} color={c.muted} />
-                        )}
-                      </Pressable>
-                    )}
-
                     <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: isActive }}
                       style={styles.rowMain}
                       delayLongPress={240}
-                      onLongPress={(e) => startDrag(node, e)}
+                      onLongPress={(e) =>
+                        startDrag(
+                          {
+                            kind: "project",
+                            id: node.project.id,
+                            name: node.project.name,
+                            node,
+                          },
+                          e,
+                        )
+                      }
+                      onPressOut={() => finishHold(() => openProjectMenu(node))}
                       onPress={() => {
-                        if (draggingNode) return;
+                        if (dragging) return;
                         onSelectProject(node.project.id);
                         onClose();
                       }}
                     >
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.rowName,
-                          { color: isActive ? c.primary : c.ink },
-                        ]}
-                      >
+                      <Text numberOfLines={1} style={[styles.rowName, { color: c.ink }]}>
                         {node.project.name}
                       </Text>
                       {node.project.locked &&
@@ -733,19 +1003,26 @@ export default function MobileProjectDrawer({
                         ))}
                     </Pressable>
 
-                    <View
-                      style={styles.dragHandle}
-                      onStartShouldSetResponder={() => true}
-                      onResponderGrant={(e) => startDrag(node, e)}
-                      onResponderMove={moveDrag}
-                      onResponderRelease={() => void endDrag()}
-                    >
-                      <GripVertical size={15} color={c.muted} />
-                    </View>
+                    {hasKids && (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`${isCollapsed ? "Show" : "Hide"} projects inside ${node.project.name}`}
+                        hitSlop={8}
+                        onPress={() => toggle(node.project.id)}
+                        style={styles.chevronBtn}
+                      >
+                        {isCollapsed ? (
+                          <ChevronRight size={16} color={c.muted} />
+                        ) : (
+                          <ChevronDown size={16} color={c.muted} />
+                        )}
+                      </Pressable>
+                    )}
 
                     <Pressable
-                      hitSlop={8}
-                      onPress={() => setActionNode(node)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${node.project.name} options`}
+                      onPress={() => openProjectMenu(node)}
                       style={styles.moreBtn}
                     >
                       <MoreHorizontal size={16} color={c.muted} />
@@ -754,492 +1031,242 @@ export default function MobileProjectDrawer({
                 );
               })}
 
+              {lineY !== null && (
+                <View
+                  pointerEvents="none"
+                  style={[styles.sectionLine, { top: lineY, backgroundColor: c.primary }]}
+                />
+              )}
+
               {roots.length === 0 && sortedGroups.length === 0 && (
                 <Text style={[styles.empty, { color: c.muted }]}>
-                  No projects yet. Type @Name in Prism or tap + above.
+                  No projects yet. Tap + above, or type @Name in Prism.
                 </Text>
               )}
             </ScrollView>
-          </View>
 
-          {/* Floating drag indicator */}
-          {draggingNode && (
-            <View
-              pointerEvents="none"
-              style={[
-                styles.dragGhost,
-                {
-                  top: Math.max(54, dragPageY - 24),
-                  backgroundColor: c.paper,
-                  borderColor: c.primary,
-                },
-              ]}
-            >
-              <Text style={[styles.dragGhostName, { color: c.ink }]} numberOfLines={1}>
-                {draggingNode.project.name}
-              </Text>
-              {dropTarget && (
-                <Text style={[styles.dragGhostHint, { color: c.primary }]} numberOfLines={1}>
-                  {dropTarget.label}
+            {/* What is being dragged, under the finger */}
+            {dragging && (
+              <Animated.View
+                pointerEvents="none"
+                style={[
+                  styles.dragGhost,
+                  {
+                    backgroundColor: c.paper,
+                    borderColor: c.hairline,
+                    boxShadow: c.shadowLift,
+                    transform: [{ translateY: ghostY }],
+                  },
+                ]}
+              >
+                <Text style={[styles.dragGhostName, { color: c.ink }]} numberOfLines={1}>
+                  {dragging.name}
                 </Text>
-              )}
-            </View>
-          )}
+                {dropTarget && (
+                  <Text
+                    style={[styles.dragGhostHint, { color: c.muted }]}
+                    numberOfLines={1}
+                  >
+                    {dropTarget.label}
+                  </Text>
+                )}
+              </Animated.View>
+            )}
+          </View>
         </Animated.View>
       </View>
 
-      {/* Project actions sheet */}
-      <Modal
-        visible={Boolean(actionNode)}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setActionNode(null)}
-      >
-        <Pressable style={styles.centerScrim} onPress={() => setActionNode(null)}>
-          <View style={[styles.dialog, { backgroundColor: c.paper, borderColor: c.line }]}>
-            <Text style={[styles.dialogTitle, { color: c.ink }]}>
-              {actionNode?.fullPath}
-            </Text>
-            <Pressable
-              style={styles.dialogItem}
-              onPress={() => {
-                if (!actionNode) return;
-                setNameInput("");
-                setCreateModal({
-                  kind: "project",
-                  parentId: actionNode.project.id,
-                  label: `New subproject in ${actionNode.project.name}`,
-                });
-                setActionNode(null);
-              }}
-            >
-              <Text style={[styles.dialogItemText, { color: c.ink }]}>
-                New subproject
-              </Text>
-            </Pressable>
-            <Pressable
-              style={styles.dialogItem}
-              onPress={() => {
-                if (!actionNode) return;
-                setNameInput("");
-                setSectionUniversal(false);
-                setCreateModal({
-                  kind: "section",
-                  parentId: null,
-                  projectId: actionNode.project.id,
-                  label: `New /section in ${actionNode.project.name}`,
-                });
-                setActionNode(null);
-              }}
-            >
-              <Text style={[styles.dialogItemText, { color: c.ink }]}>
-                New /section
-              </Text>
-            </Pressable>
-            {onSetProjectLock && (
-              <Pressable
-                style={styles.dialogItem}
-                onPress={() => {
-                  if (!actionNode) return;
-                  setLockTarget(actionNode.project);
-                  setLockPass("");
-                  setActionNode(null);
-                }}
-              >
-                <Text style={[styles.dialogItemText, { color: c.ink }]}>
-                  {actionNode?.project.locked ? "Lock settings…" : "Lock project…"}
-                </Text>
-              </Pressable>
-            )}
-            <Pressable
-              style={styles.dialogItem}
-              onPress={() => {
-                if (!actionNode) return;
-                setNameInput(actionNode.project.name);
-                setRenameTarget({ kind: "project", id: actionNode.project.id });
-                setActionNode(null);
-              }}
-            >
-              <Text style={[styles.dialogItemText, { color: c.ink }]}>
-                Rename
-              </Text>
-            </Pressable>
-            <Pressable
-              style={styles.dialogItem}
-              onPress={() => {
-                if (!actionNode) return;
-                setMoveTarget(actionNode.project);
-                setActionNode(null);
-              }}
-            >
-              <Text style={[styles.dialogItemText, { color: c.ink }]}>
-                Move to…
-              </Text>
-            </Pressable>
-            <Pressable
-              style={styles.dialogItem}
-              onPress={() => {
-                const target = actionNode?.project;
-                setActionNode(null);
-                if (!target) return;
-                Alert.alert(
-                  `Delete "${target.name}"?`,
-                  "This removes the project, its subprojects, and any exclusive quanta across synced devices.",
-                  [
-                    { text: "Cancel", style: "cancel" },
-                    {
-                      text: "Delete",
-                      style: "destructive",
-                      onPress: () => void onDeleteProject(target.id),
-                    },
-                  ],
-                );
-              }}
-            >
-              <Text style={[styles.dialogItemText, { color: c.error }]}>
-                Delete
-              </Text>
-            </Pressable>
-          </View>
-        </Pressable>
-      </Modal>
-
-      {/* Sidebar Section actions sheet */}
-      <Modal
-        visible={Boolean(actionGroup)}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setActionGroup(null)}
-      >
-        <Pressable style={styles.centerScrim} onPress={() => setActionGroup(null)}>
-          <View style={[styles.dialog, { backgroundColor: c.paper, borderColor: c.line }]}>
-            <Text style={[styles.dialogTitle, { color: c.ink }]}>
-              {actionGroup?.name}
-            </Text>
-            <Pressable
-              style={styles.dialogItem}
-              onPress={() => {
-                if (!actionGroup) return;
-                setNameInput("");
-                setCreateModal({
-                  kind: "project",
-                  parentId: null,
-                  groupId: actionGroup.id,
-                  label: `New project in ${actionGroup.name}`,
-                });
-                setActionGroup(null);
-              }}
-            >
-              <Text style={[styles.dialogItemText, { color: c.ink }]}>
-                New project here
-              </Text>
-            </Pressable>
-            <Pressable
-              style={styles.dialogItem}
-              onPress={() => {
-                if (!actionGroup) return;
-                setNameInput(actionGroup.name);
-                setRenameTarget({ kind: "group", id: actionGroup.id });
-                setActionGroup(null);
-              }}
-            >
-              <Text style={[styles.dialogItemText, { color: c.ink }]}>
-                Rename section
-              </Text>
-            </Pressable>
-            <Pressable
-              style={styles.dialogItem}
-              onPress={() => {
-                const grp = actionGroup;
-                setActionGroup(null);
-                if (!grp) return;
-                Alert.alert(
-                  `Delete section "${grp.name}"?`,
-                  "Projects inside will stay intact and move to your ungrouped list.",
-                  [
-                    { text: "Cancel", style: "cancel" },
-                    {
-                      text: "Delete",
-                      style: "destructive",
-                      onPress: () => void onDeleteSidebarGroup(grp.id),
-                    },
-                  ],
-                );
-              }}
-            >
-              <Text style={[styles.dialogItemText, { color: c.error }]}>
-                Delete section
-              </Text>
-            </Pressable>
-          </View>
-        </Pressable>
-      </Modal>
-
-      {/* Create / Rename modal */}
-      <Modal
-        visible={Boolean(createModal || renameTarget)}
-        transparent
-        animationType="fade"
-        onRequestClose={() => {
-          setCreateModal(null);
-          setRenameTarget(null);
-        }}
-      >
-        <Pressable
-          style={styles.centerScrim}
-          onPress={() => {
-            setCreateModal(null);
-            setRenameTarget(null);
-          }}
+      {menu && <MenuDialog {...menu} onClose={() => setMenu(null)} />}
+      {naming && <NameDialog {...naming} onClose={() => setNaming(null)} />}
+      {creatingSectionFor && (
+        <SectionCreateDialog
+          project={creatingSectionFor}
+          onSubmit={(name, universal) =>
+            onCreateSection(creatingSectionFor.id, name, { universal })
+          }
+          onClose={() => setCreatingSectionFor(null)}
+        />
+      )}
+      {lockTarget && onSetProjectLock && (
+        <LockDialog
+          project={lockTarget}
+          onSave={(options) => onSetProjectLock(lockTarget.id, options)}
+          onClose={() => setLockTarget(null)}
+        />
+      )}
+      {moveTarget && (
+        <Dialog
+          title={`Move “${moveTarget.name}” to`}
+          onClose={() => setMoveTarget(null)}
         >
-          <Pressable
-            style={[styles.dialog, { backgroundColor: c.paper, borderColor: c.line }]}
-            onPress={() => {}}
-          >
-            <Text style={[styles.dialogTitle, { color: c.ink }]}>
-              {createModal
-                ? createModal.label
-                : renameTarget?.kind === "group"
-                  ? "Rename sidebar section"
-                  : "Rename project"}
-            </Text>
-            <TextInput
-              autoFocus
-              value={nameInput}
-              onChangeText={setNameInput}
-              placeholder={
-                createModal?.kind === "group"
-                  ? "Section name (e.g. Information, Work)"
-                  : createModal?.kind === "section"
-                    ? "Section name (e.g. games, tasks)"
-                    : "Project name"
-              }
-              placeholderTextColor={c.muted}
-              style={[
-                styles.input,
-                { backgroundColor: c.deep, borderColor: c.line, color: c.ink },
-              ]}
-            />
-            {createModal?.kind === "section" && (
-              <View style={styles.switchRow}>
-                <Text style={[styles.switchLabel, { color: c.muted }]}>
-                  Universal section (all &amp; future projects)
-                </Text>
-                <Switch
-                  value={sectionUniversal}
-                  onValueChange={setSectionUniversal}
-                  thumbColor={sectionUniversal ? c.primary : c.muted}
-                />
-              </View>
+          <DialogScroll>
+            {moveChoice("top", "Top of the list", () =>
+              onArrangeProject({
+                projectId: moveTarget.id,
+                parentId: null,
+                groupId: null,
+              }),
             )}
-            <View style={styles.dialogActions}>
-              <Pressable
-                onPress={() => {
-                  setCreateModal(null);
-                  setRenameTarget(null);
-                  setSectionUniversal(false);
-                }}
-                style={styles.dialogBtn}
-              >
-                <Text style={{ color: c.muted, fontFamily: "DMSans_600SemiBold" }}>
-                  Cancel
-                </Text>
-              </Pressable>
-              <Pressable
-                onPress={async () => {
-                  if (!nameInput.trim()) return;
-                  if (createModal?.kind === "group") {
-                    await onCreateSidebarGroup(nameInput.trim());
-                  } else if (createModal?.kind === "section" && createModal.projectId) {
-                    await onCreateSection(createModal.projectId, nameInput.trim(), {
-                      universal: sectionUniversal,
-                    });
-                  } else if (createModal) {
-                    await onCreateProject(
-                      nameInput.trim(),
-                      createModal.parentId,
-                      createModal.groupId ?? null,
-                    );
-                  } else if (renameTarget?.kind === "group") {
-                    await onRenameSidebarGroup(renameTarget.id, nameInput.trim());
-                  } else if (renameTarget) {
-                    await onRenameProject(renameTarget.id, nameInput.trim());
-                  }
-                  setCreateModal(null);
-                  setRenameTarget(null);
-                  setSectionUniversal(false);
-                }}
-                style={[styles.dialogBtn, { backgroundColor: c.primary }]}
-              >
-                <Text style={{ color: c.onPrimary, fontFamily: "DMSans_600SemiBold" }}>
-                  Save
-                </Text>
-              </Pressable>
-            </View>
-          </Pressable>
-        </Pressable>
-      </Modal>
-
-      {/* Lock Project Modal */}
-      <Modal
-        visible={Boolean(lockTarget)}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setLockTarget(null)}
-      >
-        <Pressable style={styles.centerScrim} onPress={() => setLockTarget(null)}>
-          <Pressable
-            style={[styles.dialog, { backgroundColor: c.paper, borderColor: c.line }]}
-            onPress={() => {}}
-          >
-            <Text style={[styles.dialogTitle, { color: c.ink }]}>
-              {lockTarget?.locked
-                ? `Lock settings: ${lockTarget.name}`
-                : `Lock "${lockTarget?.name}"`}
-            </Text>
-            <Text style={[styles.switchLabel, { color: c.muted, marginBottom: 4 }]}>
-              Quanta can still be sent into locked projects from Prism anytime. Opening requires biometrics or this passphrase.
-            </Text>
-            <TextInput
-              autoFocus
-              secureTextEntry
-              value={lockPass}
-              onChangeText={setLockPass}
-              placeholder={
-                lockTarget?.locked
-                  ? "New passphrase (optional)"
-                  : "Set passphrase"
-              }
-              placeholderTextColor={c.muted}
-              style={[
-                styles.input,
-                { backgroundColor: c.deep, borderColor: c.line, color: c.ink },
-              ]}
-            />
-            <View style={styles.dialogActions}>
-              {lockTarget?.locked && (
-                <Pressable
-                  onPress={async () => {
-                    if (!lockTarget || !onSetProjectLock) return;
-                    await onSetProjectLock(lockTarget.id, { locked: false });
-                    setLockTarget(null);
-                  }}
-                  style={styles.dialogBtn}
-                >
-                  <Text style={{ color: c.error, fontFamily: "DMSans_600SemiBold" }}>
-                    Remove lock
-                  </Text>
-                </Pressable>
+            {sortedGroups.map((g) =>
+              moveChoice(g.id, `${g.name} section`, () =>
+                onArrangeProject({
+                  projectId: moveTarget.id,
+                  parentId: null,
+                  groupId: g.id,
+                }),
+              ),
+            )}
+            {flat
+              .filter((n) =>
+                canDropProjectOnTarget(moveTarget.id, n.project.id, projects),
+              )
+              .map((n) =>
+                moveChoice(n.project.id, `Inside ${n.fullPath}`, () =>
+                  onMoveProject(moveTarget.id, n.project.id),
+                ),
               )}
-              <Pressable onPress={() => setLockTarget(null)} style={styles.dialogBtn}>
-                <Text style={{ color: c.muted, fontFamily: "DMSans_600SemiBold" }}>
-                  Cancel
-                </Text>
-              </Pressable>
-              <Pressable
-                onPress={async () => {
-                  if (!lockTarget || !onSetProjectLock) return;
-                  if (!lockTarget.locked && !lockPass.trim()) return;
-                  await onSetProjectLock(lockTarget.id, {
-                    locked: true,
-                    passphrase: lockPass.trim() || undefined,
-                  });
-                  setLockTarget(null);
-                  setLockPass("");
-                }}
-                style={[styles.dialogBtn, { backgroundColor: c.primary }]}
-              >
-                <Text style={{ color: c.onPrimary, fontFamily: "DMSans_600SemiBold" }}>
-                  {lockTarget?.locked ? "Update" : "Lock"}
-                </Text>
-              </Pressable>
-            </View>
-          </Pressable>
-        </Pressable>
-      </Modal>
-
-      {/* Move modal */}
-      <Modal
-        visible={Boolean(moveTarget)}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setMoveTarget(null)}
-      >
-        <Pressable style={styles.centerScrim} onPress={() => setMoveTarget(null)}>
-          <View style={[styles.dialog, { backgroundColor: c.paper, borderColor: c.line }]}>
-            <Text style={[styles.dialogTitle, { color: c.ink }]}>
-              Move "{moveTarget?.name}" to…
-            </Text>
-            <ScrollView style={{ maxHeight: 280 }}>
-              <Pressable
-                style={styles.dialogItem}
-                onPress={async () => {
-                  if (!moveTarget) return;
-                  await onArrangeProject({
-                    projectId: moveTarget.id,
-                    parentId: null,
-                    groupId: null,
-                  });
-                  setMoveTarget(null);
-                }}
-              >
-                <Text style={[styles.dialogItemText, { color: c.ink }]}>
-                  Top level (ungrouped)
-                </Text>
-              </Pressable>
-              {sortedGroups.map((g) => (
-                <Pressable
-                  key={g.id}
-                  style={styles.dialogItem}
-                  onPress={async () => {
-                    if (!moveTarget) return;
-                    await onArrangeProject({
-                      projectId: moveTarget.id,
-                      parentId: null,
-                      groupId: g.id,
-                    });
-                    setMoveTarget(null);
-                  }}
-                >
-                  <Text style={[styles.dialogItemText, { color: c.primary }]}>
-                    Section: {g.name}
-                  </Text>
-                </Pressable>
-              ))}
-              {flat
-                .filter((n) => moveTarget && canDropOn(moveTarget.id, n.project.id))
-                .map((n) => (
-                  <Pressable
-                    key={n.project.id}
-                    style={styles.dialogItem}
-                    onPress={async () => {
-                      if (!moveTarget) return;
-                      await onMoveProject(moveTarget.id, n.project.id);
-                      setMoveTarget(null);
-                    }}
-                  >
-                    <Text style={[styles.dialogItemText, { color: c.ink }]}>
-                      Inside: {n.fullPath}
-                    </Text>
-                  </Pressable>
-                ))}
-            </ScrollView>
-          </View>
-        </Pressable>
-      </Modal>
-    </Modal>
+          </DialogScroll>
+        </Dialog>
+      )}
+    </View>
   );
 }
 
+function SectionCreateDialog({
+  project,
+  onSubmit,
+  onClose,
+}: {
+  project: ProjectRecord;
+  onSubmit: (name: string, universal: boolean) => Change;
+  onClose: () => void;
+}) {
+  const c = useColors();
+  const [name, setName] = useState("");
+  const [universal, setUniversal] = useState(false);
+  const trimmed = name.trim();
+  const submit = () =>
+    trimmed ? onSubmit(trimmed, universal) : Promise.resolve(false);
+  const { run } = useSubmit(submit, onClose);
+  return (
+    <Dialog title={`New section in ${project.name}`} onClose={onClose}>
+      <TextInput
+        autoFocus
+        accessibilityLabel="Section name"
+        value={name}
+        onChangeText={setName}
+        placeholder="Section name, such as Tasks"
+        placeholderTextColor={c.muted}
+        returnKeyType="done"
+        submitBehavior="submit"
+        onSubmitEditing={run}
+        style={[styles.dialogInput, { backgroundColor: c.inset, color: c.ink }]}
+      />
+      <View style={styles.switchRow}>
+        <Text style={[dialogStyles.note, { color: c.muted, flex: 1 }]}>
+          Universal section (all &amp; future projects)
+        </Text>
+        <Switch
+          trackColor={{ false: c.inset, true: c.primary }}
+          thumbColor={universal ? c.paper : c.muted}
+          value={universal}
+          onValueChange={setUniversal}
+        />
+      </View>
+      <DialogActions
+        label="Create"
+        disabled={!trimmed}
+        onConfirm={submit}
+        onClose={onClose}
+      />
+    </Dialog>
+  );
+}
+
+function LockDialog({
+  project,
+  onSave,
+  onClose,
+}: {
+  project: ProjectRecord;
+  onSave: (options: { locked: boolean; passphrase?: string }) => Change;
+  onClose: () => void;
+}) {
+  const c = useColors();
+  const [pass, setPass] = useState("");
+  const trimmed = pass.trim();
+  const submit = () =>
+    !project.locked && !trimmed
+      ? Promise.resolve(false)
+      : onSave({ locked: true, passphrase: trimmed || undefined });
+  const { run } = useSubmit(submit, onClose);
+  return (
+    <Dialog
+      title={project.locked ? `Lock settings: ${project.name}` : `Lock “${project.name}”`}
+      onClose={onClose}
+    >
+      <Text style={[dialogStyles.note, { color: c.muted, paddingHorizontal: 4, marginBottom: 10 }]}>
+        Quanta can still be sent into locked projects from Prism anytime. Opening requires biometrics or this passphrase.
+      </Text>
+      <TextInput
+        autoFocus
+        secureTextEntry
+        accessibilityLabel="Passphrase"
+        value={pass}
+        onChangeText={setPass}
+        placeholder={project.locked ? "New passphrase (optional)" : "Set passphrase"}
+        placeholderTextColor={c.muted}
+        returnKeyType="done"
+        submitBehavior="submit"
+        onSubmitEditing={run}
+        style={[styles.dialogInput, { backgroundColor: c.inset, color: c.ink }]}
+      />
+      {project.locked && (
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => {
+            void onSave({ locked: false }).then((ok) => {
+              if (ok) onClose();
+            });
+          }}
+          style={styles.removeLockBtn}
+        >
+          <Text style={[styles.removeLockText, { color: c.error }]}>
+            Remove lock
+          </Text>
+        </Pressable>
+      )}
+      <DialogActions
+        label={project.locked ? "Update" : "Lock"}
+        disabled={!project.locked && !trimmed}
+        onConfirm={submit}
+        onClose={onClose}
+      />
+    </Dialog>
+  );
+}
+
+const dropKey = (drop: ResolvedSidebarDrop | null) =>
+  drop
+    ? JSON.stringify([
+        drop.kind,
+        drop.kind === "project"
+          ? drop.targetProject.id
+          : drop.kind === "group"
+            ? drop.groupId
+            : drop.targetGroupId,
+        drop.kind === "group" ? null : drop.position,
+      ])
+    : "";
+
 const styles = StyleSheet.create({
   overlay: { flex: 1 },
-  backdrop: { backgroundColor: "rgba(10, 16, 24, 0.55)" },
+  backdrop: { backgroundColor: "rgba(10, 16, 24, 0.42)" },
   sheet: {
     width: "82%",
     maxWidth: 332,
-    paddingTop: 52,
+    paddingTop: 14,
     paddingHorizontal: 14,
-    paddingBottom: 24,
     elevation: 16,
     shadowColor: "#000",
     shadowOpacity: 0.28,
@@ -1252,66 +1279,56 @@ const styles = StyleSheet.create({
   sheetRight: {
     borderLeftWidth: 1,
   },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingBottom: 14,
-    marginBottom: 12,
-    borderBottomWidth: 1,
-  },
-  title: { fontSize: 20, fontFamily: "DMSans_700Bold" },
   singularityBtn: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
+    gap: 12,
     paddingHorizontal: 12,
-    paddingVertical: 11,
-    borderRadius: 12,
-    marginBottom: 10,
+    minHeight: 50,
+    borderRadius: 14,
+    marginBottom: 12,
   },
   sectionHeader: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 10,
+    paddingHorizontal: 12,
     paddingVertical: 6,
-    borderRadius: 10,
-    marginBottom: 4,
-  },
-  sectionLabel: {
-    fontSize: 11,
-    letterSpacing: 1.4,
-    fontFamily: "DMSans_700Bold",
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "transparent",
+    marginBottom: 6,
   },
   headerActionBtns: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 14,
+    gap: 20,
   },
   groupHeader: {
     flexDirection: "row",
     alignItems: "center",
-    marginTop: 12,
+    marginTop: 18,
     marginBottom: 2,
-    paddingLeft: 10,
+    paddingLeft: 12,
     paddingRight: 2,
-    paddingVertical: 5,
-    borderRadius: 9,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "transparent",
   },
   groupToggle: {
     flex: 1,
+    minHeight: 40,
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
   },
   groupTitle: {
-    fontSize: 13,
-    fontFamily: "DMSans_600SemiBold",
+    flexShrink: 1,
+    fontSize: 13.5,
+    fontFamily: "DMSans_500Medium",
   },
   groupEmpty: {
-    marginHorizontal: 10,
-    marginVertical: 4,
+    marginVertical: 2,
     paddingHorizontal: 12,
     paddingVertical: 9,
     borderRadius: 9,
@@ -1319,18 +1336,23 @@ const styles = StyleSheet.create({
     borderStyle: "dashed",
   },
   groupEmptyText: {
-    fontSize: 12.5,
+    fontSize: 14,
     fontFamily: "DMSans_400Regular",
   },
   scroll: { flex: 1 },
-  empty: { padding: 12, fontSize: 13.5, lineHeight: 20, fontFamily: "DMSans_400Regular" },
+  empty: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    fontSize: 15,
+    lineHeight: 23,
+    fontFamily: "DMSans_400Regular",
+  },
   row: {
     position: "relative",
     flexDirection: "row",
     alignItems: "center",
-    paddingVertical: 8,
-    paddingRight: 4,
-    borderRadius: 10,
+    minHeight: 46,
+    borderRadius: 14,
   },
   dropBarTop: {
     position: "absolute",
@@ -1349,13 +1371,14 @@ const styles = StyleSheet.create({
     borderRadius: 2,
   },
   chevronBtn: {
-    width: 14,
-    marginRight: 1,
+    width: 32,
+    height: 46,
     alignItems: "center",
     justifyContent: "center",
   },
   rowMain: {
     flex: 1,
+    minHeight: 46,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "flex-start",
@@ -1364,73 +1387,65 @@ const styles = StyleSheet.create({
   rowName: {
     flex: 1,
     textAlign: "left",
-    fontSize: 14.5,
+    fontSize: 16.5,
     fontFamily: "DMSans_500Medium",
   },
-  dragHandle: {
-    paddingHorizontal: 6,
-    paddingVertical: 6,
-    opacity: 0.55,
+  moreBtn: { width: 40, height: 40, alignItems: "center", justifyContent: "center" },
+  lifted: { opacity: 0.35 },
+  sectionLine: {
+    position: "absolute",
+    left: 6,
+    right: 6,
+    height: 2.5,
+    borderRadius: 2,
   },
-  moreBtn: { padding: 6 },
   dragGhost: {
     position: "absolute",
-    left: 16,
-    right: 16,
-    borderRadius: 12,
-    borderWidth: 1.5,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    top: 0,
+    left: 2,
+    right: 2,
+    borderRadius: 14,
+    borderWidth: 1,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
-    elevation: 8,
-  },
-  dragGhostName: {
-    fontSize: 14,
-    fontFamily: "DMSans_700Bold",
-    flex: 1,
-  },
-  dragGhostHint: {
-    fontSize: 12,
-    fontFamily: "DMSans_600SemiBold",
-  },
-  centerScrim: {
-    flex: 1,
-    backgroundColor: "rgba(10, 16, 24, 0.58)",
-    justifyContent: "center",
-    padding: 24,
-  },
-  dialog: {
-    borderRadius: 18,
-    borderWidth: 1,
-    padding: 18,
     gap: 10,
   },
-  dialogTitle: { fontSize: 16.5, fontFamily: "DMSans_700Bold" },
-  dialogItem: { paddingVertical: 11 },
-  dialogItemText: { fontSize: 15, fontFamily: "DMSans_500Medium" },
-  input: {
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 15,
+  dragGhostName: {
+    fontSize: 16,
+    fontFamily: "DMSans_500Medium",
+    flexShrink: 0,
+    maxWidth: "55%",
+  },
+  dragGhostHint: {
+    flex: 1,
+    textAlign: "right",
+    fontSize: 13,
     fontFamily: "DMSans_400Regular",
   },
-  dialogActions: { flexDirection: "row", justifyContent: "flex-end", gap: 10, marginTop: 6 },
-  dialogBtn: { paddingHorizontal: 16, paddingVertical: 9, borderRadius: 10 },
+  dialogInput: {
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    fontSize: 16,
+    fontFamily: "DMSans_400Regular",
+  },
   switchRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 10,
-    paddingVertical: 4,
+    marginTop: 10,
+    paddingHorizontal: 4,
   },
-  switchLabel: {
-    flex: 1,
-    fontSize: 13,
-    lineHeight: 18,
-    fontFamily: "DMSans_400Regular",
+  removeLockBtn: {
+    alignSelf: "flex-start",
+    paddingHorizontal: 6,
+    paddingTop: 10,
+  },
+  removeLockText: {
+    fontSize: 14,
+    fontFamily: "DMSans_600SemiBold",
   },
 });

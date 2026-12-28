@@ -7,8 +7,8 @@
 /* ---------- MarkdownContent ---------- */
 .md-root {
   color: var(--ink);
-  font-size: 14px;
-  line-height: 1.6;
+  font-size: inherit;
+  line-height: inherit;
   word-break: break-word;
 }
 
@@ -299,11 +299,11 @@
   max-height: min(640px, 78vh);
   display: flex;
   flex-direction: column;
-  border-radius: 18px;
-  border: 1px solid var(--line);
-  background: var(--deep);
+  border-radius: 22px;
+  border: 1px solid var(--hairline);
+  background: var(--paper);
   color: var(--ink);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.42);
+  box-shadow: var(--shadow-lift), 0 24px 64px rgba(0, 0, 0, 0.36);
   overflow: hidden;
 }
 
@@ -533,11 +533,11 @@
 
 .quick-capture-modal {
   width: min(620px, 100%);
-  border-radius: 20px;
-  border: 1px solid var(--line);
-  background: var(--deep);
+  border-radius: 24px;
+  border: 1px solid var(--hairline);
+  background: var(--paper);
   color: var(--ink);
-  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-lift), 0 28px 72px rgba(0, 0, 0, 0.38);
   overflow: visible;
   position: relative;
 }

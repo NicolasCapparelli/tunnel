@@ -192,4 +192,62 @@ describe("Self-hosted Quanta server", () => {
     setTimeout(() => backend.close(), 25);
     await expect(pending).rejects.toThrow();
   });
+
+  it("delivers realtime hints again after every listener left and a new one joined", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "quanta-server-test-"));
+    running = await startQuantaServer({
+      host: "127.0.0.1",
+      port: 0,
+      dataDir: tmpDir,
+      ownerPassword: "super-secret-passphrase",
+      ownerLabel: "Owner",
+    });
+    const auth = await loginToQuantaServer({
+      endpoint: running.endpoint,
+      password: "super-secret-passphrase",
+      deviceLabel: "Test",
+    });
+    let tickets = 0;
+    const backend = new QuantaSyncBackend(
+      running.endpoint,
+      { accessToken: async () => auth.token },
+      (input, init) => {
+        if (String(input).endsWith("/v1/hint-ticket")) tickets++;
+        return fetch(input, init);
+      },
+    );
+    try {
+      const stop = backend.onHint(() => {});
+      await expect.poll(() => tickets).toBe(1);
+      stop();
+      const stopAgain = backend.onHint(() => {});
+      await expect.poll(() => tickets).toBe(2);
+      stopAgain();
+    } finally {
+      backend.close();
+    }
+  });
+
+  it("answers bad requests without failing and limits password guessing", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "quanta-server-test-"));
+    running = await startQuantaServer({
+      host: "127.0.0.1",
+      port: 0,
+      dataDir: tmpDir,
+      ownerPassword: "super-secret-passphrase",
+    });
+    const login = (body: string) =>
+      fetch(`${running!.endpoint}/v1/auth/login`, { method: "POST", body });
+    expect((await login("{not json")).status).toBe(400);
+    // Only the sync API may be read from other origins.
+    const overview = await fetch(`${running.endpoint}/api/overview`);
+    expect(overview.status).toBe(200);
+    expect(overview.headers.get("access-control-allow-origin")).toBeNull();
+    const health = await fetch(`${running.endpoint}/health`);
+    expect(health.headers.get("access-control-allow-origin")).toBe("*");
+    for (let i = 0; i < 10; i++)
+      expect((await login(JSON.stringify({ password: "wrong" }))).status).toBe(401);
+    const right = JSON.stringify({ password: "super-secret-passphrase" });
+    expect((await login(right)).status).toBe(429);
+  });
 });

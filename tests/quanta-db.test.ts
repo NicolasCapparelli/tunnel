@@ -18,6 +18,7 @@ import {
   hashProjectPassphrase,
   importLegacySingularity,
   isQuantaExpired,
+  mergeLocalQuantaDump,
   moveProject,
   purgeExpiredQuanta,
   quantaItems,
@@ -35,7 +36,9 @@ import {
   setProjectLock,
   togglePinQuanta,
   updateQuantaRoutes,
+  uploadPendingBlobs,
   verifyProjectPassphrase,
+  type QuantaAttachment,
 } from "../packages/shared/src/quanta";
 
 let db: EntanglementDb;
@@ -323,5 +326,99 @@ describe("Quanta SQLite Entanglement model", () => {
     const purged = await purgeExpiredQuanta(db);
     expect(purged).toBe(1);
     expect(await db.get(quantaItems, expired.id)).toBeNull();
+  });
+
+  it("moves a project out of its sidebar section when nesting, after its new siblings", async () => {
+    const group = await createSidebarGroup(db, { name: "Work" });
+    const { project: root } = await createProject(db, { name: "Root" });
+    const { project: first } = await createProject(db, { name: "First", parentId: root.id });
+    const { project: moved } = await createProject(db, { name: "Moved", groupId: group.id });
+    await moveProject(db, moved.id, root.id);
+    const after = (await db.get(quantaProjects, moved.id))!;
+    expect(after.parentId).toBe(root.id);
+    expect(after.groupId).toBeNull();
+    expect(after.sortOrder).toBeGreaterThan(first.sortOrder);
+  });
+
+  it("carries sidebar sections over when merging a local database", async () => {
+    const at = { sortOrder: 0, createdAt: 1, updatedAt: 1 };
+    const project = { parentId: null, defaultSectionName: "Ideas", ...at };
+    await mergeLocalQuantaDump(db, {
+      sidebarGroups: [{ id: "grp-1", name: "Work", ...at }],
+      projects: [
+        { id: "p-1", name: "Grouped", groupId: "grp-1", ...project },
+        { id: "p-2", name: "Dangling", groupId: "grp-gone", ...project },
+      ],
+      sections: [],
+      items: [],
+      routes: [],
+    });
+    expect((await db.get(quantaSidebarGroups, "grp-1"))?.name).toBe("Work");
+    expect((await db.get(quantaProjects, "p-1"))?.groupId).toBe("grp-1");
+    expect((await db.get(quantaProjects, "p-2"))?.groupId).toBeNull();
+  });
+});
+
+describe("uploadPendingBlobs", () => {
+  const att = (blobId: string): QuantaAttachment => ({
+    id: `att-${blobId}`,
+    blobId,
+    name: `${blobId}.txt`,
+    mimeType: "text/plain",
+    size: 1,
+    sha256: "0".repeat(64),
+    kind: "file",
+  });
+
+  it("uploads only what the server is missing and remembers it", async () => {
+    const uploaded: string[] = [];
+    const onServer = new Set(["known"]);
+    const checks: string[] = [];
+    const run = () =>
+      uploadPendingBlobs({
+        attachments: [att("known"), att("remote"), att("elsewhere"), att("mine"), att("mine")],
+        onServer,
+        readLocal: async (a) => (a.blobId === "mine" ? new Uint8Array([1]) : null),
+        blobs: {
+          exists: async (id) => (checks.push(id), id === "remote"),
+          upload: async ({ blobId }) => void uploaded.push(blobId),
+        },
+      });
+    expect(await run()).toBe(true);
+    expect(uploaded).toEqual(["mine"]);
+    expect([...onServer].sort()).toEqual(["known", "mine", "remote"]);
+    expect(checks).toEqual(["remote", "elsewhere", "mine"]);
+    expect(await run()).toBe(false);
+  });
+
+  it("stops while offline and keeps going past one rejected file", async () => {
+    const onServer = new Set<string>();
+    let calls = 0;
+    const readLocal = async () => new Uint8Array([1]);
+    await uploadPendingBlobs({
+      attachments: [att("a"), att("b")],
+      onServer,
+      readLocal,
+      blobs: {
+        exists: async () => {
+          calls++;
+          throw new Error("offline");
+        },
+        upload: async () => {},
+      },
+    });
+    expect(calls).toBe(1);
+    await uploadPendingBlobs({
+      attachments: [att("bad"), att("good")],
+      onServer,
+      readLocal,
+      blobs: {
+        exists: async () => false,
+        upload: async ({ blobId }) => {
+          if (blobId === "bad") throw new Error("rejected");
+        },
+      },
+    });
+    expect([...onServer]).toEqual(["good"]);
   });
 });

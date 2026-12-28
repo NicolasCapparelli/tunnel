@@ -10,32 +10,25 @@ import {
 import { ArrowUp, ArrowRight } from "lucide-react-native";
 import { shouldLaunchQuanta } from "@quanta/shared/composer";
 import * as Haptics from "expo-haptics";
+import type { Colors } from "./colors";
 export default function SendRail({
   ready,
   busy,
   onSend,
-  onUse,
   c,
   horizontal = false,
 }: {
   ready: boolean;
   busy: boolean;
   onSend: () => void;
-  onUse?: () => void;
   horizontal?: boolean;
-  c: {
-    primary: string;
-    onPrimary: string;
-    line: string;
-    paper: string;
-    muted: string;
-  };
+  c: Colors;
 }) {
   const progress = useRef(new Animated.Value(0)).current,
     fade = useRef(new Animated.Value(1)).current,
     burst = useRef(new Animated.Value(1)).current;
   const [length, setLength] = useState(360);
-  const [armed, setArmed] = useState(false);
+  const armed = useRef(false);
   const launching = useRef(false);
   const reduced = useRef(false);
   useEffect(() => {
@@ -43,18 +36,10 @@ export default function SendRail({
       reduced.current = v;
     });
   }, []);
-  const current = useRef({
-    ready,
-    busy,
-    onSend,
-    onUse,
-    length,
-    horizontal,
-    armed,
-  });
-  current.current = { ready, busy, onSend, onUse, length, horizontal, armed };
+  const current = useRef({ ready, busy, onSend, length, horizontal });
+  current.current = { ready, busy, onSend, length, horizontal };
   const reset = () => {
-    setArmed(false);
+    armed.current = false;
     Animated.timing(progress, {
       toValue: 0,
       duration: 280,
@@ -92,7 +77,7 @@ export default function SendRail({
       ]).start(() => {
         progress.setValue(0);
         burst.setValue(1);
-        setArmed(false);
+        armed.current = false;
         Animated.timing(fade, {
           toValue: 1,
           duration: reduced.current ? 0 : 280,
@@ -126,11 +111,10 @@ export default function SendRail({
           travel(current.current.length, current.current.horizontal),
           velocity,
         );
-        if (next && !current.current.armed)
+        if (next && !armed.current)
           void Haptics.selectionAsync().catch(() => {});
-        setArmed(next);
+        armed.current = next;
       },
-      onPanResponderGrant: () => current.current.onUse?.(),
       onPanResponderRelease: (_, g) => {
         if (
           shouldLaunchQuanta(
@@ -163,14 +147,26 @@ export default function SendRail({
       accessibilityActions={[{ name: "activate", label: "Tunnel quanta" }]}
       onAccessibilityAction={launch}
       style={{
-        width: horizontal ? "100%" : 56,
+        width: horizontal ? "100%" : 60,
         height: horizontal ? 60 : undefined,
-        borderWidth: 1,
-        borderColor: c.line,
-        borderRadius: horizontal ? 30 : 22,
-        backgroundColor: c.paper,
       }}
     >
+      {/* The track is one finished picture, shadow included; only the handle is drawn as it slides. */}
+      <View
+        pointerEvents="none"
+        renderToHardwareTextureAndroid
+        style={{ position: "absolute", inset: -BLEED, padding: BLEED }}
+      >
+      <View
+        style={{
+          flex: 1,
+          borderWidth: 1,
+          borderColor: c.hairline,
+          borderRadius: 30,
+          backgroundColor: c.paper,
+          boxShadow: c.raised.boxShadow,
+        }}
+      >
       {horizontal ? (
         <Animated.Text
           pointerEvents="none"
@@ -183,9 +179,8 @@ export default function SendRail({
             textAlign: "center",
             textAlignVertical: "center",
             lineHeight: 58,
-            fontSize: 11,
-            fontFamily: "DMSans_600SemiBold",
-            letterSpacing: 2.4,
+            fontSize: 15,
+            fontFamily: "DMSans_500Medium",
             color: ready ? c.primary : c.muted,
             opacity: progress.interpolate({
               inputRange: [0, 0.5],
@@ -194,16 +189,16 @@ export default function SendRail({
             }),
           }}
         >
-          {busy ? "TUNNELING" : "SLIDE TO SEND"}
+          {busy ? "Tunneling…" : "Slide to send"}
         </Animated.Text>
       ) : (
         <>
           <View
             style={{
               position: "absolute",
-              top: 62,
-              bottom: 76,
-              left: 25,
+              top: 30,
+              bottom: 82,
+              left: 27,
               justifyContent: "space-between",
             }}
           >
@@ -211,11 +206,12 @@ export default function SendRail({
               <View
                 key={i}
                 style={{
-                  width: 5,
-                  height: 5,
-                  borderRadius: 2.5,
-                  backgroundColor: c.primary,
-                  opacity: 0.5,
+                  width: 4,
+                  height: 4,
+                  borderRadius: 2,
+                  backgroundColor: ready ? c.primary : c.muted,
+                  // Thinning out towards the far side, like the wave that makes it through.
+                  opacity: 0.12 + (i / 11) * 0.5,
                 }}
               />
             ))}
@@ -225,34 +221,38 @@ export default function SendRail({
             style={{
               position: "absolute",
               top: "50%",
-              left: -48,
+              marginTop: -10,
+              left: -46,
               width: 150,
               transform: [{ rotate: "-90deg" }],
             }}
           >
             <Text
               style={{
-                fontSize: 8,
-                fontFamily: "DMSans_600SemiBold",
-                letterSpacing: 2,
+                alignSelf: "center",
+                fontSize: 13.5,
+                fontFamily: "DMSans_500Medium",
                 color: ready ? c.primary : c.muted,
                 textAlign: "center",
                 backgroundColor: c.paper,
-                padding: 7,
+                paddingHorizontal: 12,
               }}
             >
-              {busy ? "TUNNELING" : "SLIDE TO SEND"}
+              {busy ? "Tunneling…" : "Slide to send"}
             </Text>
           </View>
         </>
       )}
+      </View>
+      </View>
       <Animated.View
+        renderToHardwareTextureAndroid
         style={{
           position: "absolute",
           ...(horizontal
-            ? { left: 6, top: 6, width: 46, height: 46, borderRadius: 23 }
-            : { bottom: 12, left: 10, width: 34, height: 48, borderRadius: 20 }),
-          backgroundColor: ready ? c.primary : c.line,
+            ? { left: 7, top: 7, width: 46, height: 46, borderRadius: 23 }
+            : { bottom: 7, left: 7, width: 46, height: 58, borderRadius: 23 }),
+          backgroundColor: ready ? c.primary : c.inset,
           alignItems: "center",
           justifyContent: "center",
           opacity: fade,
@@ -279,6 +279,9 @@ export default function SendRail({
     </View>
   );
 }
+
+/** Room around the track for its shadow. */
+const BLEED = 16;
 
 // Distance the handle can travel inside the rail.
 function travel(length: number, horizontal: boolean) {

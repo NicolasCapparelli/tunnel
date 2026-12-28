@@ -10,16 +10,20 @@ import {
 } from "react-native";
 import { Check, CheckSquare, Copy, Square } from "lucide-react-native";
 import * as Clipboard from "expo-clipboard";
-import { useAuroraTokens, nativeColor } from "@aurora/react-native";
 import {
   parseMarkdown,
   toggleMarkdownCheckbox,
   type MarkdownBlock,
   type MarkdownInline,
 } from "@quanta/shared/markdown";
+import { useColors, type Colors } from "./colors";
 
 export interface MobileMarkdownContentProps {
   text: string;
+  /** Latest quanta card uses slightly larger, calmer body text. */
+  latest?: boolean;
+  /** Full un-truncated source text, used so checkbox toggles never slice off text. */
+  sourceText?: string;
   onToggleCheckbox?: (nextText: string) => void;
   onCopyCode?: (code: string) => void;
 }
@@ -33,19 +37,12 @@ const MONO_FONT = Platform.select({
 function MobileCodeBlock({
   language,
   code,
-  colors,
+  c,
   onCopyCode,
 }: {
   language: string;
   code: string;
-  colors: {
-    inset: string;
-    deep: string;
-    ink: string;
-    muted: string;
-    primary: string;
-    line: string;
-  };
+  c: Colors;
   onCopyCode?: (code: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
@@ -68,16 +65,16 @@ function MobileCodeBlock({
     <View
       style={[
         styles.codeBlock,
-        { backgroundColor: colors.inset, borderColor: colors.line },
+        { backgroundColor: c.inset, borderColor: c.hairline },
       ]}
     >
       <View
         style={[
           styles.codeHeader,
-          { backgroundColor: colors.deep, borderBottomColor: colors.line },
+          { backgroundColor: c.deep, borderBottomColor: c.hairline },
         ]}
       >
-        <Text style={[styles.codeLang, { color: colors.muted }]}>
+        <Text style={[styles.codeLang, { color: c.muted }]}>
           {(language || "code").toUpperCase()}
         </Text>
         <Pressable
@@ -88,14 +85,14 @@ function MobileCodeBlock({
           accessibilityLabel="Copy code"
         >
           {copied ? (
-            <Check size={13} color={colors.primary} />
+            <Check size={13} color={c.primary} />
           ) : (
-            <Copy size={13} color={colors.muted} />
+            <Copy size={13} color={c.muted} />
           )}
           <Text
             style={[
               styles.codeCopyLabel,
-              { color: copied ? colors.primary : colors.muted },
+              { color: copied ? c.primary : c.muted },
             ]}
           >
             {copied ? "Copied" : "Copy"}
@@ -103,7 +100,7 @@ function MobileCodeBlock({
         </Pressable>
       </View>
       <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-        <Text selectable style={[styles.codeText, { color: colors.ink }]}>
+        <Text selectable style={[styles.codeText, { color: c.ink }]}>
           {code}
         </Text>
       </ScrollView>
@@ -113,22 +110,14 @@ function MobileCodeBlock({
 
 export default function MobileMarkdownContent({
   text,
+  latest = false,
+  sourceText,
   onToggleCheckbox,
   onCopyCode,
 }: MobileMarkdownContentProps) {
-  const tokens = useAuroraTokens();
-  const c = {
-    surface: nativeColor(tokens.surface),
-    paper: nativeColor(tokens.surfaceContainer),
-    deep: nativeColor(tokens.surfaceContainerLow),
-    inset: nativeColor(tokens.surfaceContainerHighest),
-    ink: nativeColor(tokens.onSurface),
-    muted: nativeColor(tokens.onSurfaceVariant),
-    primary: nativeColor(tokens.primary),
-    line: nativeColor(tokens.outlineVariant),
-  };
-
+  const c = useColors();
   const blocks = useMemo(() => parseMarkdown(text), [text]);
+  const fullSource = sourceText ?? text;
 
   const openSafeLink = (url: string) => {
     void Linking.openURL(url).catch(() => {
@@ -185,7 +174,7 @@ export default function MobileMarkdownContent({
           return (
             <Text
               key={key}
-              style={[styles.link, { color: c.primary }]}
+              style={[styles.link, { color: c.ink }]}
               onPress={() => openSafeLink(token.url)}
               accessibilityRole="link"
             >
@@ -217,7 +206,7 @@ export default function MobileMarkdownContent({
             style={[
               headingStyle,
               { color: block.level >= 4 ? c.muted : c.ink },
-              block.level === 1 && { borderBottomColor: c.line },
+              block.level === 1 && { borderBottomColor: c.hairline },
             ]}
           >
             {renderInlines(block.inlines, key)}
@@ -226,7 +215,15 @@ export default function MobileMarkdownContent({
       }
       case "paragraph":
         return (
-          <Text key={key} selectable style={[styles.paragraph, { color: c.ink }]}>
+          <Text
+            key={key}
+            selectable
+            style={[
+              styles.paragraph,
+              latest && styles.paragraphLatest,
+              { color: c.ink },
+            ]}
+          >
             {renderInlines(block.inlines, key)}
           </Text>
         );
@@ -236,7 +233,7 @@ export default function MobileMarkdownContent({
             key={key}
             language={block.language}
             code={block.code}
-            colors={c}
+            c={c}
             onCopyCode={onCopyCode}
           />
         );
@@ -279,7 +276,10 @@ export default function MobileMarkdownContent({
                             typeof item.checkboxIndex === "number"
                           ) {
                             onToggleCheckbox(
-                              toggleMarkdownCheckbox(text, item.checkboxIndex),
+                              toggleMarkdownCheckbox(
+                                fullSource,
+                                item.checkboxIndex,
+                              ),
                             );
                           }
                         }}
@@ -290,13 +290,19 @@ export default function MobileMarkdownContent({
                         accessibilityState={{ checked: Boolean(item.checked) }}
                       >
                         {item.checked ? (
-                          <CheckSquare size={17} color={c.primary} />
+                          <CheckSquare size={18} color={c.primary} />
                         ) : (
-                          <Square size={17} color={c.muted} />
+                          <Square size={18} color={c.muted} />
                         )}
                       </Pressable>
                     ) : (
-                      <Text style={[styles.listBullet, { color: c.muted }]}>
+                      <Text
+                        style={[
+                          styles.listBullet,
+                          latest && styles.listTextLatest,
+                          { color: c.muted },
+                        ]}
+                      >
                         {block.ordered ? `${block.start + idx}.` : bulletChar}
                       </Text>
                     )}
@@ -305,6 +311,7 @@ export default function MobileMarkdownContent({
                       selectable
                       style={[
                         styles.listText,
+                        latest && styles.listTextLatest,
                         { color: isTask && item.checked ? c.muted : c.ink },
                         isTask && item.checked && styles.strike,
                       ]}
@@ -328,13 +335,13 @@ export default function MobileMarkdownContent({
             key={key}
             horizontal
             showsHorizontalScrollIndicator={false}
-            style={[styles.tableWrap, { borderColor: c.line }]}
+            style={[styles.tableWrap, { borderColor: c.hairline }]}
           >
             <View>
               <View
                 style={[
                   styles.tableRow,
-                  { backgroundColor: c.inset, borderBottomColor: c.line },
+                  { backgroundColor: c.inset, borderBottomColor: c.hairline },
                 ]}
               >
                 {block.headers.map((cell, cIdx) => (
@@ -344,7 +351,7 @@ export default function MobileMarkdownContent({
                       styles.tableCell,
                       cIdx < block.headers.length - 1 && {
                         borderRightWidth: StyleSheet.hairlineWidth,
-                        borderRightColor: c.line,
+                        borderRightColor: c.hairline,
                       },
                     ]}
                   >
@@ -368,7 +375,7 @@ export default function MobileMarkdownContent({
                   style={[
                     styles.tableRow,
                     rIdx < block.rows.length - 1 && {
-                      borderBottomColor: c.line,
+                      borderBottomColor: c.hairline,
                     },
                   ]}
                 >
@@ -379,7 +386,7 @@ export default function MobileMarkdownContent({
                         styles.tableCell,
                         cIdx < row.length - 1 && {
                           borderRightWidth: StyleSheet.hairlineWidth,
-                          borderRightColor: c.line,
+                          borderRightColor: c.hairline,
                         },
                       ]}
                     >
@@ -418,36 +425,41 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   h1: {
-    fontSize: 19,
-    fontWeight: "700",
-    lineHeight: 25,
+    fontSize: 20,
+    fontFamily: "DMSans_700Bold",
+    lineHeight: 27,
     marginTop: 4,
     paddingBottom: 4,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   h2: {
-    fontSize: 17,
-    fontWeight: "700",
-    lineHeight: 23,
+    fontSize: 18,
+    fontFamily: "DMSans_700Bold",
+    lineHeight: 25,
     marginTop: 4,
   },
   h3: {
-    fontSize: 15.5,
-    fontWeight: "600",
-    lineHeight: 21,
+    fontSize: 16.5,
+    fontFamily: "DMSans_600SemiBold",
+    lineHeight: 23,
     marginTop: 2,
   },
   h4: {
-    fontSize: 14,
-    fontWeight: "600",
-    lineHeight: 20,
+    fontSize: 15,
+    fontFamily: "DMSans_600SemiBold",
+    lineHeight: 21,
   },
   paragraph: {
-    fontSize: 14.5,
-    lineHeight: 21.5,
+    fontSize: 16.5,
+    lineHeight: 25,
+    fontFamily: "DMSans_400Regular",
+  },
+  paragraphLatest: {
+    fontSize: 19,
+    lineHeight: 29,
   },
   bold: {
-    fontWeight: "700",
+    fontFamily: "DMSans_700Bold",
   },
   italic: {
     fontStyle: "italic",
@@ -457,14 +469,14 @@ const styles = StyleSheet.create({
   },
   inlineCode: {
     fontFamily: MONO_FONT,
-    fontSize: 13,
+    fontSize: 13.5,
     borderRadius: 5,
   },
   link: {
     textDecorationLine: "underline",
   },
   codeBlock: {
-    borderRadius: 12,
+    borderRadius: 14,
     borderWidth: 1,
     overflow: "hidden",
     marginVertical: 4,
@@ -473,7 +485,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 10,
+    paddingHorizontal: 11,
     paddingVertical: 6,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
@@ -491,26 +503,26 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
   },
   codeCopyLabel: {
-    fontSize: 11.5,
-    fontWeight: "500",
+    fontSize: 12,
+    fontFamily: "DMSans_500Medium",
   },
   codeText: {
     fontFamily: MONO_FONT,
-    fontSize: 12.5,
-    lineHeight: 19,
-    padding: 11,
+    fontSize: 13,
+    lineHeight: 19.5,
+    padding: 12,
   },
   blockquote: {
     borderLeftWidth: 3,
-    borderTopRightRadius: 8,
-    borderBottomRightRadius: 8,
+    borderTopRightRadius: 10,
+    borderBottomRightRadius: 10,
     paddingVertical: 6,
-    paddingHorizontal: 10,
+    paddingHorizontal: 11,
     gap: 4,
     marginVertical: 2,
   },
   listWrap: {
-    gap: 4,
+    gap: 5,
   },
   listItemWrap: {
     gap: 2,
@@ -522,21 +534,26 @@ const styles = StyleSheet.create({
   },
   listBullet: {
     minWidth: 16,
-    fontSize: 14.5,
-    lineHeight: 21.5,
-    fontWeight: "600",
+    fontSize: 16.5,
+    lineHeight: 25,
+    fontFamily: "DMSans_600SemiBold",
   },
   checkboxBtn: {
-    paddingTop: 2,
+    paddingTop: 4,
   },
   listText: {
     flex: 1,
-    fontSize: 14.5,
-    lineHeight: 21.5,
+    fontSize: 16.5,
+    lineHeight: 25,
+    fontFamily: "DMSans_400Regular",
+  },
+  listTextLatest: {
+    fontSize: 19,
+    lineHeight: 29,
   },
   tableWrap: {
     borderWidth: 1,
-    borderRadius: 10,
+    borderRadius: 12,
     marginVertical: 4,
   },
   tableRow: {
@@ -550,12 +567,13 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
   },
   tableHeaderText: {
-    fontSize: 13,
-    fontWeight: "700",
+    fontSize: 13.5,
+    fontFamily: "DMSans_700Bold",
   },
   tableCellText: {
-    fontSize: 13,
-    lineHeight: 18,
+    fontSize: 13.5,
+    lineHeight: 19,
+    fontFamily: "DMSans_400Regular",
   },
   hr: {
     height: 1,

@@ -67,7 +67,7 @@ export function canDropProjectOnTarget(
  * - Dropping a project above (top 26%), inside (middle 48%), or below (bottom 26%) another project
  * - Dropping a project onto any sidebar section header or empty section drop box
  * - Dropping a project onto the ungrouped PROJECTS area to pull it out of a section
- * - Dragging a sidebar section header above/below another section header to reorder
+ * - Dragging a whole sidebar section between the others (`rects` must be in list order)
  */
 export function resolveSidebarDrop(options: {
   pointerY: number;
@@ -78,29 +78,13 @@ export function resolveSidebarDrop(options: {
   allProjects: readonly ProjectRecord[];
 }): ResolvedSidebarDrop | null {
   const { pointerY, dragging, rects, allProjects } = options;
+  if (dragging.kind === "group") return resolveGroupDrop(pointerY, dragging.groupId, rects);
 
   for (const r of rects) {
     if (pointerY < r.top || pointerY > r.bottom) continue;
     const height = Math.max(1, r.bottom - r.top);
     const rel = (pointerY - r.top) / height;
 
-    if (dragging.kind === "group") {
-      if (r.kind === "group" && r.groupId !== dragging.groupId) {
-        const position = rel < 0.5 ? "before" : "after";
-        return {
-          kind: "reorder-group",
-          targetGroupId: r.groupId,
-          position,
-          label:
-            position === "before"
-              ? `Move section above ${r.groupName}`
-              : `Move section below ${r.groupName}`,
-        };
-      }
-      continue;
-    }
-
-    // Dragging a project
     if (r.kind === "ungrouped") {
       return {
         kind: "group",
@@ -144,6 +128,38 @@ export function resolveSidebarDrop(options: {
     }
   }
   return null;
+}
+
+/**
+ * A section takes its projects along, so it lands between whole sections: the pointer counts
+ * against the middle of each one, header and projects together. Null where nothing would move.
+ */
+function resolveGroupDrop(
+  pointerY: number,
+  draggedGroupId: string,
+  rects: readonly SidebarDropRect[],
+): ResolvedSidebarDrop | null {
+  const spans: { id: string; name: string; top: number; bottom: number }[] = [];
+  for (const r of rects) {
+    const current = spans.at(-1);
+    if (r.kind === "group" && r.groupId !== current?.id) {
+      spans.push({ id: r.groupId, name: r.groupName, top: r.top, bottom: r.bottom });
+    } else if (current && r.kind !== "ungrouped") {
+      current.bottom = r.bottom;
+    }
+  }
+  const from = spans.findIndex((s) => s.id === draggedGroupId);
+  const slot = spans.filter((s) => (s.top + s.bottom) / 2 < pointerY).length;
+  if (from < 0 || slot === from || slot === from + 1) return null;
+
+  const position = slot < spans.length ? "before" : "after";
+  const target = spans[Math.min(slot, spans.length - 1)];
+  return {
+    kind: "reorder-group",
+    targetGroupId: target.id,
+    position,
+    label: `${position === "before" ? "Above" : "Below"} ${target.name}`,
+  };
 }
 
 /** Converts a resolved drop target into the exact `arrangeProject` parameters. */

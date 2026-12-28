@@ -20,6 +20,9 @@ describe("Aurora integration", () => {
             v.tokens.surfaceContainerLow,
           ),
         ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          AuroraContrast.ratio(v.tokens.onSurfaceVariant, v.tokens.surface),
+        ).toBeGreaterThanOrEqual(4.5);
       }
   });
   it("switches selection on the same runtime and rejects retired preferences safely", () => {

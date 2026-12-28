@@ -26,11 +26,12 @@ import {
   Plus,
   Scale,
   ScanText,
+  Slash,
   Sparkles,
   X,
 } from "lucide-react-native";
-import { useAuroraTokens, nativeColor } from "@aurora/react-native";
 import type { Attachment } from "@quanta/shared";
+import { handleMobileListAutoContinue } from "@quanta/shared/list-editing";
 import {
   detectActiveTrigger,
   findContextProjectForSection,
@@ -43,10 +44,12 @@ import {
   type RoutingCatalog,
   type RoutingPill,
 } from "@quanta/shared/routing";
+import { useColors } from "./colors";
+import { type } from "./type";
 
 let mobilePillSeq = 1;
 
-interface MobilePrismComposerProps {
+export interface MobilePrismComposerProps {
   catalog: RoutingCatalog;
   text: string;
   onChangeText: (next: string) => void;
@@ -64,7 +67,8 @@ interface MobilePrismComposerProps {
   onPaste: () => void;
   onRemoveAttachment: (index: number) => void;
   onInspectPill?: (pill: RoutingPill) => void;
-  onSubmit: (plan: ResolvedQuantaPlan) => Promise<void>;
+  /** Resolves to false when nothing was sent; the draft then stays. */
+  onSubmit: (plan: ResolvedQuantaPlan) => Promise<boolean>;
 }
 
 export default function MobilePrismComposer({
@@ -87,56 +91,24 @@ export default function MobilePrismComposer({
   onInspectPill,
   onSubmit,
 }: MobilePrismComposerProps) {
-  const tokens = useAuroraTokens();
-  const c = {
-    surface: nativeColor(tokens.surface),
-    paper: nativeColor(tokens.surfaceContainer),
-    deep: nativeColor(tokens.surfaceContainerLow),
-    inset: nativeColor(tokens.surfaceContainerHighest),
-    ink: nativeColor(tokens.onSurface),
-    muted: nativeColor(tokens.onSurfaceVariant),
-    primary: nativeColor(tokens.primary),
-    onPrimary: nativeColor(tokens.onPrimary),
-    line: nativeColor(tokens.outlineVariant),
-  };
+  const c = useColors();
 
   const inputRef = useRef<TextInput | null>(null);
   const [cursorEnd, setCursorEnd] = useState(text.length);
+  // Set only to move the cursor after a mid-text insertion; the input owns it otherwise.
+  const [placeCursor, setPlaceCursor] = useState<number | null>(null);
 
   const handleTextChange = (nextText: string) => {
-    // Auto-continue markdown bullets / numbered / checklist items when Enter is typed on mobile!
-    if (
-      nextText.length === text.length + 1 &&
-      nextText.endsWith("\n") &&
-      nextText.slice(0, -1) === text
-    ) {
-      const lastNl = text.lastIndexOf("\n");
-      const currentLine = text.slice(lastNl + 1);
-      const taskM = currentLine.match(/^([ \t]*)([-*+])\s+\[([ xX])\]\s*(.*)$/);
-      const bulletM = !taskM ? currentLine.match(/^([ \t]*)([-*+])\s+(.*)$/) : null;
-      const numM = !taskM && !bulletM ? currentLine.match(/^([ \t]*)(\d+)\.\s+(.*)$/) : null;
-      if (taskM || bulletM || numM) {
-        const indent = (taskM ?? bulletM ?? numM)![1];
-        const body = (taskM ? taskM[4] : (bulletM ?? numM)![3]).trim();
-        const beforeLine = lastNl >= 0 ? text.slice(0, lastNl + 1) : "";
-        let updated: string;
-        if (!body) {
-          updated =
-            indent.length >= 2
-              ? beforeLine + currentLine.slice(2)
-              : beforeLine;
-        } else if (taskM) {
-          updated = `${nextText}${indent}${taskM[2]} [ ] `;
-        } else if (bulletM) {
-          updated = `${nextText}${indent}${bulletM[2]} `;
-        } else {
-          updated = `${nextText}${indent}${Number(numM![2]) + 1}. `;
-        }
-        setCursorEnd(updated.length);
-        onChangeText(updated);
-        onTypingPulse?.(1);
-        return;
+    if (busy) return; // The draft being sent is cleared when it lands.
+    const autoList = handleMobileListAutoContinue(text, nextText, cursorEnd);
+    if (autoList) {
+      setCursorEnd(autoList.cursor);
+      if (autoList.cursor < autoList.text.length) {
+        setPlaceCursor(autoList.cursor);
       }
+      onChangeText(autoList.text);
+      onTypingPulse?.(1);
+      return;
     }
     const delta = nextText.length - text.length;
     // Update cursor synchronously so autocomplete never lags behind onSelectionChange
@@ -202,17 +174,19 @@ export default function MobilePrismComposer({
       ...opt.pill,
     };
 
-    // Strip the typed @query / /query / >query cleanly out of the text input
+    // Strip the typed @query / /query / &query / >query cleanly out of the text input
     // and promote it into a real rounded pill chip inside the composer!
     const before = text.slice(0, trigger.start);
     const after = text.slice(trigger.end).replace(/^ +/, "");
     const joined =
       before && after && !/\s$/.test(before) ? `${before} ${after}` : `${before}${after}`;
     const nextText = joined.replace(/^ +/, "");
+    const cursor = nextText.length - after.length;
 
     onChangePills([...pills, pill]);
     onChangeText(nextText);
-    setCursorEnd(nextText.length);
+    setCursorEnd(cursor);
+    if (after) setPlaceCursor(cursor);
     onTypingPulse?.(1);
     inputRef.current?.focus();
   };
@@ -223,204 +197,149 @@ export default function MobilePrismComposer({
   };
 
   const hasContent = Boolean(plan.cleanText.trim() || attachments.length > 0);
+  const canSend = hasContent && !busy;
 
   const handleSubmit = async () => {
-    if (busy || !hasContent) return;
-    await onSubmit(plan);
+    if (!canSend || !(await onSubmit(plan))) return;
     onChangePills([]);
     onChangeText("");
     setCursorEnd(0);
   };
 
+  const placeholder = pills.length
+    ? "Write your quanta…"
+    : defaultTarget
+      ? `Add to ${defaultTarget.projectName}${
+          defaultTarget.sectionId ? ` /${defaultTarget.sectionName}` : ""
+        }…`
+      : compact
+        ? "Add to Singularity…"
+        : "What’s on your mind?";
+
+  const tools = [
+    { label: "Attach files", Icon: Paperclip, onPress: onAttach },
+    { label: "Scan text", Icon: ScanText, onPress: onOcr },
+    { label: "Take photo", Icon: Camera, onPress: onCamera },
+    { label: "Paste", Icon: ClipboardPaste, onPress: onPaste },
+  ];
+
+  const pillAccent = (pill: RoutingPill) => {
+    if (pill.sigil === "&") {
+      if (pill.pinQuanta) return "#f0c67a";
+      if (pill.quantaKind === "ephemeral") return "#f59e6b";
+      if (pill.quantaKind === "decision") return "#9ec5ff";
+      if (pill.quantaKind === "question") return "#e5b8f4";
+      if (pill.quantaKind === "idea") return "#f0c67a";
+      if (pill.quantaKind === "snippet") return "#7bd4ff";
+      return c.primary;
+    }
+    return c.primary;
+  };
+
+  const renderPillIcon = (pill: RoutingPill, color: string) => {
+    if (pill.sigil === "/" || pill.sigil === "#") return <Slash size={12} color={color} />;
+    if (pill.sigil === ">") return <Monitor size={12} color={color} />;
+    if (pill.sigil === "&") {
+      if (pill.pinQuanta) return <Pin size={12} color={color} />;
+      if (pill.quantaKind === "task") return <CheckSquare size={12} color={color} />;
+      if (pill.quantaKind === "ephemeral") return <Flame size={12} color={color} />;
+      if (pill.quantaKind === "decision") return <Scale size={12} color={color} />;
+      if (pill.quantaKind === "question") return <HelpCircle size={12} color={color} />;
+      if (pill.quantaKind === "idea") return <Lightbulb size={12} color={color} />;
+      if (pill.quantaKind === "snippet") return <Code2 size={12} color={color} />;
+      return <Link2 size={12} color={color} />;
+    }
+    if (pill.isSingularity) return <Sparkles size={12} color={color} />;
+    return <Folder size={12} color={color} />;
+  };
+
   return (
     <View style={styles.wrap}>
-      {/* Above-input autocomplete menu */}
       {trigger && options.length > 0 && (
         <View
           style={[
             styles.autocomplete,
-            { backgroundColor: c.deep, borderColor: c.line },
+            { backgroundColor: c.paper, borderColor: c.hairline, boxShadow: c.shadowLift },
           ]}
         >
-          <Text
-            style={[
-              styles.acHeader,
-              { color: c.muted, borderBottomColor: c.line },
-            ]}
-          >
+          <Text style={[styles.acHeader, { color: c.muted }]}>
             {trigger.sigil === "@"
-              ? "PROJECTS & SUBPROJECTS"
-              : trigger.sigil === "/" || trigger.sigil === "#"
-                ? contextProject
-                  ? `SECTIONS IN ${contextProject.displayLabel.toUpperCase()}`
-                  : "PROJECT SECTIONS"
+              ? "Projects"
+              : trigger.sigil === ">"
+                ? "Devices"
                 : trigger.sigil === "&"
-                  ? "QUANTA TYPES & MODIFIERS"
-                  : "PAIRED & REMOTE DEVICES"}
+                  ? "Quanta types"
+                  : contextProject
+                    ? `Sections in ${contextProject.displayLabel}`
+                    : "Sections"}
           </Text>
           <ScrollView
             keyboardShouldPersistTaps="always"
             style={styles.acScroll}
             nestedScrollEnabled
           >
-            {options.map((opt) => (
-              <Pressable
-                key={opt.id}
-                onPress={() => insertOption(opt)}
-                style={({ pressed }) => [
-                  styles.acRow,
-                  pressed && { backgroundColor: c.paper },
-                ]}
-              >
-                {opt.kind === "project" && (
-                  <Folder size={15} color={c.primary} />
-                )}
-                {opt.kind === "singularity" && (
-                  <Sparkles size={15} color={c.primary} />
-                )}
-                {opt.kind === "create-project" && (
-                  <FolderPlus size={15} color={c.primary} />
-                )}
-                {opt.kind === "section" && (
-                  <Text style={[styles.slashGlyph, { color: c.primary }]}>/</Text>
-                )}
-                {opt.kind === "create-section" && (
-                  <Plus size={15} color={c.primary} />
-                )}
-                {opt.kind === "device" && (
-                  <Monitor size={15} color={c.primary} />
-                )}
-                {opt.kind === "quanta-type" &&
-                  (opt.pinQuanta ? (
-                    <Pin size={15} color="#f0c67a" />
-                  ) : opt.quantaKind === "task" ? (
-                    <CheckSquare size={15} color="#6fe0c2" />
-                  ) : opt.quantaKind === "ephemeral" ? (
-                    <Flame size={15} color="#f59e6b" />
-                  ) : opt.quantaKind === "decision" ? (
-                    <Scale size={15} color="#9ec5ff" />
-                  ) : opt.quantaKind === "question" ? (
-                    <HelpCircle size={15} color="#e5b8f4" />
-                  ) : opt.quantaKind === "idea" ? (
-                    <Lightbulb size={15} color="#f0c67a" />
-                  ) : opt.quantaKind === "snippet" ? (
-                    <Code2 size={15} color="#7bd4ff" />
-                  ) : (
-                    <Link2 size={15} color={c.primary} />
-                  ))}
-
-                <View style={styles.acTextCol}>
-                  <Text
-                    style={[styles.acTitle, { color: c.ink }]}
-                    numberOfLines={1}
-                  >
-                    {opt.kind === "create-project"
-                      ? `Create "${opt.name}"`
-                      : opt.kind === "create-section"
-                        ? `Create /${opt.name}`
-                        : opt.kind === "device"
-                          ? opt.savePathAlias
-                            ? `${opt.deviceName}/${opt.savePathAlias}`
-                            : opt.deviceName
-                          : opt.name}
+            {options.map((opt) => {
+              const detail = optionDetail(opt);
+              return (
+                <Pressable
+                  key={opt.id}
+                  accessibilityRole="button"
+                  onPress={() => insertOption(opt)}
+                  style={({ pressed }) => [
+                    styles.acRow,
+                    pressed && { backgroundColor: c.inset },
+                  ]}
+                >
+                  {renderOptionIcon(opt, c.muted, c.primary)}
+                  <Text style={[styles.acTitle, { color: c.ink }]} numberOfLines={1}>
+                    {optionTitle(opt)}
                   </Text>
-                  {(opt.kind === "project" ||
-                    opt.kind === "create-project" ||
-                    opt.kind === "singularity") && (
-                    <Text
-                      style={[styles.acPath, { color: c.muted }]}
-                      numberOfLines={1}
-                    >
-                      {opt.fullPath}
+                  {Boolean(detail) && (
+                    <Text style={[styles.acDetail, { color: c.muted }]} numberOfLines={1}>
+                      {detail}
                     </Text>
                   )}
-                  {opt.kind === "quanta-type" && (
-                    <Text
-                      style={[styles.acPath, { color: c.muted }]}
-                      numberOfLines={1}
-                    >
-                      {opt.description}
-                    </Text>
-                  )}
-                  {opt.kind === "section" && opt.isDefault && (
-                    <Text style={[styles.acPath, { color: c.primary }]}>
-                      Default section
-                    </Text>
-                  )}
-                  {opt.kind === "device" && (
-                    <Text style={[styles.acPath, { color: c.muted }]}>
-                      {opt.connected ? "Connected" : "Remote relay / offline"}
-                      {opt.savePathAlias ? ` · /${opt.savePathAlias}` : ""}
-                    </Text>
-                  )}
-                </View>
-              </Pressable>
-            ))}
+                </Pressable>
+              );
+            })}
           </ScrollView>
         </View>
       )}
 
-      {/* Main Prism multi-input card */}
       <View
         style={[
           styles.card,
-          { backgroundColor: c.paper, borderColor: c.line },
+          { backgroundColor: c.paper, borderColor: c.hairline, boxShadow: c.shadowLift },
         ]}
       >
-        {/* Sleek routing & quanta-type pills (clean labels without raw '@' prefix) */}
         {pills.length > 0 && (
           <View style={styles.pillWrap}>
             {pills.map((pill) => {
-              const accent =
-                pill.sigil === "&"
-                  ? pill.pinQuanta
-                    ? "#f0c67a"
-                    : pill.quantaKind === "ephemeral"
-                      ? "#f59e6b"
-                      : pill.quantaKind === "decision"
-                        ? "#9ec5ff"
-                        : pill.quantaKind === "question"
-                          ? "#e5b8f4"
-                          : pill.quantaKind === "idea"
-                            ? "#f0c67a"
-                            : c.primary
-                  : pill.sigil === ">"
-                    ? "#7bd4ff"
-                    : c.primary;
+              const accent = pillAccent(pill);
+              const isTyped = pill.sigil === "&";
               return (
                 <Pressable
                   key={pill.id}
                   onPress={() => onInspectPill?.(pill)}
                   style={[
                     styles.pillChip,
-                    {
-                      backgroundColor: `${accent}1A`,
-                      borderColor: `${accent}66`,
+                    { backgroundColor: c.inset },
+                    isTyped && {
+                      backgroundColor: `${accent}1F`,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: `${accent}55`,
                     },
                   ]}
                 >
-                  <Text style={[styles.pillGlyph, { color: accent }]}>
-                    {pill.sigil === "@"
-                      ? pill.isSingularity
-                        ? "✦"
-                        : "◆"
-                      : pill.sigil === "/" || pill.sigil === "#"
-                        ? "/"
-                        : pill.sigil === ">"
-                          ? "›"
-                          : pill.pinQuanta
-                            ? "★"
-                            : pill.quantaKind === "task"
-                              ? "☑"
-                              : pill.quantaKind === "ephemeral"
-                                ? "⧗"
-                                : "◈"}
-                  </Text>
-                  <Text style={[styles.pillChipText, { color: c.ink }]}>
+                  {renderPillIcon(pill, accent)}
+                  <Text
+                    style={[styles.pillChipText, { color: c.ink }]}
+                    numberOfLines={1}
+                  >
                     {pill.displayLabel}
                   </Text>
                   <Pressable
-                    hitSlop={8}
+                    hitSlop={10}
                     onPress={() => removePill(pill.id)}
                     accessibilityLabel={`Remove ${pill.displayLabel}`}
                   >
@@ -436,16 +355,17 @@ export default function MobilePrismComposer({
           ref={inputRef}
           multiline
           textAlignVertical="top"
+          accessibilityLabel="Write a quanta"
           value={text}
-          placeholder={
-            pills.length > 0
-              ? "Write your Quanta…"
-              : defaultTarget
-                ? `Add to ${defaultTarget.projectName}${defaultTarget.sectionName ? ` /${defaultTarget.sectionName}` : ""}…`
-                : "Capture a Quanta… @project · /section · &task · >device"
-          }
+          placeholder={placeholder}
           placeholderTextColor={c.muted}
-          onSelectionChange={(e) => setCursorEnd(e.nativeEvent.selection.end)}
+          selection={
+            placeCursor === null ? undefined : { start: placeCursor, end: placeCursor }
+          }
+          onSelectionChange={(e) => {
+            setCursorEnd(e.nativeEvent.selection.end);
+            setPlaceCursor(null);
+          }}
           onChangeText={handleTextChange}
           onKeyPress={(e) => {
             if (
@@ -458,68 +378,59 @@ export default function MobilePrismComposer({
           }}
           style={[
             styles.input,
+            !compact && !text && !pills.length && styles.inputInvite,
             compact && styles.inputCompact,
             pills.length > 0 && styles.inputWithPills,
             { color: c.ink },
           ]}
         />
 
-        {/* Recent quick-target chips OR default destination hint when no pills added */}
-        {pills.length === 0 && (
+        {!compact && pills.length === 0 && recentTargets.length > 0 && (
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
             keyboardShouldPersistTaps="always"
-            contentContainerStyle={styles.defaultHintRow}
+            contentContainerStyle={styles.recentRow}
             style={{ flexGrow: 0 }}
           >
-            <View
-              style={[
-                styles.defaultHintPill,
-                { backgroundColor: c.deep, borderColor: c.line },
-              ]}
-            >
-              <Sparkles size={11} color={defaultTarget ? c.primary : c.muted} />
-              <Text
-                style={[
-                  styles.defaultHintText,
-                  { color: defaultTarget ? c.primary : c.muted },
+            {recentTargets.slice(0, 4).map((draft, idx) => (
+              <Pressable
+                key={`${draft.tokenText}-${idx}`}
+                accessibilityRole="button"
+                accessibilityLabel={`Route to ${draft.displayLabel}`}
+                onPress={() => insertDirectPill(draft)}
+                style={({ pressed }) => [
+                  styles.recentChip,
+                  { backgroundColor: c.inset },
+                  pressed && { opacity: 0.75 },
                 ]}
               >
-                {defaultTarget
-                  ? `${defaultTarget.projectName}${defaultTarget.sectionName ? ` /${defaultTarget.sectionName}` : ""}`
-                  : "Singularity"}
-              </Text>
-            </View>
-            {!compact &&
-              recentTargets.slice(0, 4).map((draft, idx) => (
-                <Pressable
-                  key={`${draft.tokenText}-${idx}`}
-                  onPress={() => insertDirectPill(draft)}
-                  style={[
-                    styles.recentChip,
-                    { backgroundColor: c.deep, borderColor: c.line },
-                  ]}
+                {draft.sigil === ">" ? (
+                  <Monitor size={11} color={c.primary} />
+                ) : (
+                  <Folder size={11} color={c.primary} />
+                )}
+                <Text
+                  style={[styles.recentText, { color: c.muted }]}
+                  numberOfLines={1}
                 >
-                  <Text style={[styles.recentDot, { color: c.primary }]}>◆</Text>
-                  <Text style={[styles.defaultHintText, { color: c.ink }]}>
-                    {draft.displayLabel}
-                  </Text>
-                </Pressable>
-              ))}
+                  {draft.displayLabel}
+                </Text>
+              </Pressable>
+            ))}
           </ScrollView>
         )}
 
-        {/* Attachment previews */}
         {attachments.length > 0 && (
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
             contentContainerStyle={styles.attRow}
           >
             {attachments.map((att, idx) => (
               <View
-                key={`${att.name}-${idx}`}
+                key={att.uri ?? `${att.name}-${idx}`}
                 style={[styles.attChip, { backgroundColor: c.inset }]}
               >
                 {att.mimeType.startsWith("image/") && att.uri ? (
@@ -534,7 +445,7 @@ export default function MobilePrismComposer({
                   {att.name}
                 </Text>
                 <Pressable
-                  hitSlop={8}
+                  hitSlop={10}
                   onPress={() => onRemoveAttachment(idx)}
                   accessibilityLabel={`Remove ${att.name}`}
                 >
@@ -545,60 +456,40 @@ export default function MobilePrismComposer({
           </ScrollView>
         )}
 
-        {/* Action Row: Attach, OCR, Camera, Paste + Send */}
-        <View
-          style={[
-            styles.footer,
-            { borderTopColor: c.line, backgroundColor: c.deep },
-          ]}
-        >
-          <View style={styles.toolRow}>
+        <View style={styles.footer}>
+          {tools.map(({ label, Icon, onPress }) => (
             <Pressable
-              accessibilityLabel="Attach files"
-              onPress={onAttach}
-              style={[styles.toolBtn, { backgroundColor: c.paper }]}
+              key={label}
+              accessibilityRole="button"
+              accessibilityLabel={label}
+              onPress={onPress}
+              style={({ pressed }) => [
+                styles.toolBtn,
+                pressed && { backgroundColor: c.inset },
+              ]}
             >
-              <Paperclip size={19} color={c.ink} />
+              <Icon size={23} color={c.muted} strokeWidth={1.7} />
             </Pressable>
-            <Pressable
-              accessibilityLabel="Scan text with OCR"
-              onPress={onOcr}
-              style={[styles.toolBtn, { backgroundColor: c.paper }]}
-            >
-              <ScanText size={19} color={c.ink} />
-            </Pressable>
-            <Pressable
-              accessibilityLabel="Take photo"
-              onPress={onCamera}
-              style={[styles.toolBtn, { backgroundColor: c.paper }]}
-            >
-              <Camera size={19} color={c.ink} />
-            </Pressable>
-            <Pressable
-              accessibilityLabel="Paste from clipboard"
-              onPress={onPaste}
-              style={[styles.toolBtn, { backgroundColor: c.paper }]}
-            >
-              <ClipboardPaste size={19} color={c.ink} />
-            </Pressable>
-          </View>
-
+          ))}
+          <Text style={[styles.hint, { color: c.muted }]} numberOfLines={1}>
+            {busy
+              ? "Saving…"
+              : hasContent && !pills.length && !defaultTarget
+                ? "to Singularity"
+                : ""}
+          </Text>
           <Pressable
-            accessibilityLabel="Send Quanta"
-            disabled={busy || !hasContent}
+            accessibilityRole="button"
+            accessibilityLabel="Send quanta"
+            accessibilityState={{ disabled: !canSend, busy }}
+            disabled={!canSend}
             onPress={() => void handleSubmit()}
             style={[
               styles.sendBtn,
-              {
-                backgroundColor: c.primary,
-                opacity: busy || !hasContent ? 0.45 : 1,
-              },
+              { backgroundColor: canSend ? c.primary : c.inset },
             ]}
           >
-            <ArrowUp size={20} color={c.onPrimary} />
-            <Text style={[styles.sendLabel, { color: c.onPrimary }]}>
-              {busy ? "Saving" : "Send"}
-            </Text>
+            <ArrowUp size={24} color={canSend ? c.onPrimary : c.muted} />
           </Pressable>
         </View>
       </View>
@@ -606,145 +497,127 @@ export default function MobilePrismComposer({
   );
 }
 
+function renderOptionIcon(opt: AutocompleteOption, muted: string, primary: string) {
+  switch (opt.kind) {
+    case "project":
+      return <Folder size={16} color={muted} />;
+    case "singularity":
+      return <Sparkles size={16} color={muted} />;
+    case "create-project":
+      return <FolderPlus size={16} color={muted} />;
+    case "section":
+      return <Slash size={16} color={muted} />;
+    case "create-section":
+      return <Plus size={16} color={muted} />;
+    case "device":
+      return <Monitor size={16} color={muted} />;
+    case "quanta-type":
+      if (opt.pinQuanta) return <Pin size={16} color="#f0c67a" />;
+      if (opt.quantaKind === "task") return <CheckSquare size={16} color={primary} />;
+      if (opt.quantaKind === "ephemeral") return <Flame size={16} color="#f59e6b" />;
+      if (opt.quantaKind === "decision") return <Scale size={16} color="#9ec5ff" />;
+      if (opt.quantaKind === "question") return <HelpCircle size={16} color="#e5b8f4" />;
+      if (opt.quantaKind === "idea") return <Lightbulb size={16} color="#f0c67a" />;
+      if (opt.quantaKind === "snippet") return <Code2 size={16} color="#7bd4ff" />;
+      return <Link2 size={16} color={primary} />;
+  }
+}
+
+function optionTitle(opt: AutocompleteOption): string {
+  if (opt.kind === "create-project") return `Create "${opt.name}"`;
+  if (opt.kind === "create-section") return `Create /${opt.name}`;
+  if (opt.kind === "device") {
+    return opt.savePathAlias ? `${opt.deviceName}/${opt.savePathAlias}` : opt.deviceName;
+  }
+  return opt.name;
+}
+
+/** Only what the name doesn't already say. */
+function optionDetail(opt: AutocompleteOption): string {
+  if (opt.kind === "device") return opt.connected ? "" : "Relay / offline";
+  if (opt.kind === "section") return opt.isDefault ? "default" : "";
+  if (opt.kind === "create-section") return "";
+  if (opt.kind === "quanta-type") return opt.description;
+  return opt.fullPath === opt.name ? "" : opt.fullPath;
+}
+
 const styles = StyleSheet.create({
-  wrap: {
-    width: "100%",
-    gap: 10,
-  },
-  autocomplete: {
-    borderRadius: 16,
-    borderWidth: 1,
-    maxHeight: 220,
-    overflow: "hidden",
-  },
+  wrap: { width: "100%", gap: 8 },
+  autocomplete: { borderRadius: 18, borderWidth: 1, overflow: "hidden", padding: 6 },
   acHeader: {
-    fontSize: 10,
-    fontWeight: "700",
-    letterSpacing: 1.2,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderBottomWidth: 1,
-    fontFamily: "DMSans_600SemiBold",
+    fontSize: 12.5,
+    paddingHorizontal: 10,
+    paddingTop: 5,
+    paddingBottom: 5,
+    fontFamily: "DMSans_500Medium",
   },
-  acScroll: {
-    maxHeight: 184,
-  },
+  acScroll: { maxHeight: 188 },
   acRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
+    gap: 11,
+    minHeight: 44,
+    paddingHorizontal: 10,
+    borderRadius: 12,
   },
-  slashGlyph: {
-    fontSize: 16,
-    fontFamily: "DMSans_700Bold",
-    width: 15,
-    textAlign: "center",
-  },
-  acTextCol: {
+  acTitle: { flexShrink: 1, fontSize: 15.5, fontFamily: "DMSans_500Medium" },
+  acDetail: {
     flex: 1,
-  },
-  acTitle: {
-    fontSize: 14.5,
-    fontFamily: "DMSans_600SemiBold",
-  },
-  acPath: {
-    fontSize: 12,
+    textAlign: "right",
+    fontSize: 12.5,
     fontFamily: "DMSans_400Regular",
-    marginTop: 1,
   },
-  card: {
-    borderRadius: 22,
-    borderWidth: 1,
-    overflow: "hidden",
-  },
+  card: { borderRadius: 28, borderWidth: 1 },
   pillWrap: {
     flexDirection: "row",
     flexWrap: "wrap",
     gap: 7,
-    paddingHorizontal: 14,
-    paddingTop: 12,
-    paddingBottom: 2,
+    paddingHorizontal: 18,
+    paddingTop: 18,
   },
   pillChip: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+    maxWidth: "100%",
     paddingHorizontal: 11,
-    paddingVertical: 5,
+    paddingVertical: 6,
     borderRadius: 999,
-    borderWidth: 1,
   },
-  pillGlyph: {
-    fontSize: 11,
-    fontFamily: "DMSans_700Bold",
+  pillChipText: { flexShrink: 1, fontSize: 13.5, fontFamily: "DMSans_500Medium" },
+  input: {
+    minHeight: 152,
+    maxHeight: 264,
+    paddingHorizontal: 22,
+    paddingTop: 20,
+    paddingBottom: 8,
+    fontSize: 18,
+    lineHeight: 27,
+    fontFamily: "DMSans_400Regular",
   },
-  pillSlash: {
-    fontSize: 13,
-    fontFamily: "DMSans_700Bold",
-  },
-  pillChipText: {
-    fontSize: 13,
-    fontFamily: "DMSans_600SemiBold",
+  /** The empty home composer asks a little louder than what gets written in it. */
+  inputInvite: type.prompt,
+  inputCompact: { minHeight: 62, maxHeight: 170, paddingTop: 18 },
+  inputWithPills: { minHeight: 62, paddingTop: 12 },
+  recentRow: {
+    paddingHorizontal: 18,
+    paddingBottom: 6,
+    gap: 6,
   },
   recentChip: {
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
     borderRadius: 999,
-    borderWidth: 1,
   },
-  recentDot: {
-    fontSize: 8,
-  },
-  input: {
-    minHeight: 92,
-    maxHeight: 190,
-    paddingHorizontal: 16,
-    paddingTop: 14,
-    paddingBottom: 10,
-    fontSize: 16,
-    lineHeight: 23,
-    fontFamily: "DMSans_400Regular",
-  },
-  inputWithPills: {
-    minHeight: 64,
-    paddingTop: 8,
-  },
-  inputCompact: {
-    minHeight: 56,
-    maxHeight: 126,
-    paddingTop: 10,
-    fontSize: 15,
-  },
-  defaultHintRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 7,
-    paddingHorizontal: 14,
-    paddingBottom: 10,
-  },
-  defaultHintPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 999,
-    borderWidth: 1,
-  },
-  defaultHintText: {
-    fontSize: 12,
+  recentText: {
+    maxWidth: 120,
+    fontSize: 12.5,
     fontFamily: "DMSans_500Medium",
   },
-  attRow: {
-    paddingHorizontal: 14,
-    paddingBottom: 10,
-    gap: 8,
-  },
+  attRow: { paddingHorizontal: 14, paddingVertical: 6, gap: 8 },
   attChip: {
     flexDirection: "row",
     alignItems: "center",
@@ -754,47 +627,39 @@ const styles = StyleSheet.create({
     borderRadius: 10,
   },
   attThumb: {
-    width: 26,
-    height: 26,
+    width: 28,
+    height: 28,
     borderRadius: 5,
     borderWidth: 1.5,
     borderColor: "#f7f4ec",
   },
-  attName: {
-    maxWidth: 130,
-    fontSize: 12.5,
-    fontFamily: "DMSans_500Medium",
-  },
+  attName: { maxWidth: 130, fontSize: 13, fontFamily: "DMSans_500Medium" },
   footer: {
-    padding: 10,
-    borderTopWidth: 1,
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  toolRow: {
-    flexDirection: "row",
-    gap: 8,
-    flex: 1,
+    paddingLeft: 9,
+    paddingRight: 10,
+    paddingBottom: 10,
   },
   toolBtn: {
-    flex: 1,
+    width: 50,
     height: 52,
-    borderRadius: 14,
+    borderRadius: 26,
     alignItems: "center",
     justifyContent: "center",
   },
-  sendBtn: {
-    height: 52,
-    paddingHorizontal: 16,
-    borderRadius: 14,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
+  hint: {
+    flex: 1,
+    textAlign: "right",
+    paddingHorizontal: 10,
+    fontSize: 12.5,
+    fontFamily: "DMSans_400Regular",
   },
-  sendLabel: {
-    fontSize: 14.5,
-    fontFamily: "DMSans_700Bold",
+  sendBtn: {
+    width: 54,
+    height: 54,
+    borderRadius: 27,
+    alignItems: "center",
+    justifyContent: "center",
   },
 });

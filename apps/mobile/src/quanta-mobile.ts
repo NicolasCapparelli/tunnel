@@ -3,6 +3,7 @@ import * as SecureStore from "expo-secure-store";
 import * as Crypto from "expo-crypto";
 import * as SQLite from "expo-sqlite";
 import * as FS from "expo-file-system/legacy";
+import * as Sharing from "expo-sharing";
 import type { EntanglementDb, Row, SqlExecutor, SqlValue } from "@entanglement/core";
 import type { Attachment } from "@quanta/shared";
 import {
@@ -12,6 +13,7 @@ import {
   makeId,
   mergeLocalQuantaDump,
   openQuantaDb,
+  uploadPendingBlobs,
   type LegacyEntryRecord,
   type LegacyMigrationResult,
   type LegacyRawQuanta,
@@ -25,11 +27,13 @@ import {
   type QuantaRuntime,
   type QuantaSettings,
   type SectionRecord,
+  type SidebarGroupRecord,
 } from "@quanta/shared/quanta";
 
 const AUTH_KEY = "quanta-server-auth";
 const SETTINGS_KEY = "quanta-settings-v1";
 const MIGRATION_PREFIX = "quanta-legacy-migration-v2:";
+const UPLOADED_PREFIX = "quanta-uploaded-blobs:";
 const BLOB_CACHE_DIR = `${FS.documentDirectory}quanta-blobs/`;
 
 export interface MigrationSummary extends LegacyMigrationResult {
@@ -258,17 +262,35 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
+/** Fills a cache entry in one step, so an interrupted write never leaves a half file behind. */
+async function writeCacheBlob(
+  blobId: string,
+  fill: (partUri: string) => Promise<void>,
+): Promise<string> {
+  const uri = `${BLOB_CACHE_DIR}${blobId}`;
+  const part = `${uri}.part-${Crypto.randomUUID()}`;
+  try {
+    await fill(part);
+    await FS.moveAsync({ from: part, to: uri });
+    return uri;
+  } catch (e) {
+    await FS.deleteAsync(part, { idempotent: true }).catch(() => {});
+    throw e;
+  }
+}
+
+/** Copies draft files into the blob cache. Uploading happens later, see `uploadMobileBlobs`. */
 export async function prepareMobileAttachments(
   files: readonly Attachment[],
-  blobs: QuantaBlobClient | null,
 ): Promise<QuantaAttachment[]> {
   if (files.length === 0) return [];
   await FS.makeDirectoryAsync(BLOB_CACHE_DIR, { intermediates: true });
   const result: QuantaAttachment[] = [];
 
   for (const file of files) {
-    if (!file.uri) continue;
-    const b64 = await FS.readAsStringAsync(file.uri, {
+    const { uri } = file;
+    if (!uri) throw new Error(`${file.name} is no longer available. Attach it again.`);
+    const b64 = await FS.readAsStringAsync(uri, {
       encoding: FS.EncodingType.Base64,
     });
     const rawBytes = base64ToBytes(b64);
@@ -282,28 +304,10 @@ export async function prepareMobileAttachments(
       b.toString(16).padStart(2, "0"),
     ).join("");
     const blobId = `blob-${sha256.slice(0, 32)}`;
-    const cacheUri = `${BLOB_CACHE_DIR}${blobId}`;
-    const info = await FS.getInfoAsync(cacheUri);
+    const info = await FS.getInfoAsync(`${BLOB_CACHE_DIR}${blobId}`);
     if (!info.exists) {
-      await FS.copyAsync({ from: file.uri, to: cacheUri });
+      await writeCacheBlob(blobId, (part) => FS.copyAsync({ from: uri, to: part }));
     }
-
-    if (blobs) {
-      try {
-        const exists = await blobs.exists(blobId);
-        if (!exists) {
-          await blobs.upload({
-            blobId,
-            bytes,
-            mimeType: file.mimeType,
-            sha256,
-          });
-        }
-      } catch {
-        /* Keep cached locally even if offline. */
-      }
-    }
-
     result.push({
       id: makeId("att"),
       blobId,
@@ -321,17 +325,18 @@ export async function resolveMobileBlobUri(
   att: QuantaAttachment,
   blobs: QuantaBlobClient | null,
 ): Promise<string | null> {
-  await FS.makeDirectoryAsync(BLOB_CACHE_DIR, { intermediates: true });
-  const cacheUri = `${BLOB_CACHE_DIR}${att.blobId}`;
-  const info = await FS.getInfoAsync(cacheUri);
-  if (info.exists) return cacheUri;
-  if (!blobs) return null;
   try {
+    await FS.makeDirectoryAsync(BLOB_CACHE_DIR, { intermediates: true });
+    const cacheUri = `${BLOB_CACHE_DIR}${att.blobId}`;
+    const info = await FS.getInfoAsync(cacheUri);
+    if (info.exists) return cacheUri;
+    if (!blobs) return null;
     const bytes = await blobs.download(att.blobId);
-    await FS.writeAsStringAsync(cacheUri, bytesToBase64(bytes), {
-      encoding: FS.EncodingType.Base64,
-    });
-    return cacheUri;
+    return await writeCacheBlob(att.blobId, (part) =>
+      FS.writeAsStringAsync(part, bytesToBase64(bytes), {
+        encoding: FS.EncodingType.Base64,
+      }),
+    );
   } catch {
     return null;
   }
@@ -353,9 +358,11 @@ export async function readMobileBlobBytes(
   if (!blobs) return null;
   try {
     const bytes = await blobs.download(blobId);
-    await FS.writeAsStringAsync(cacheUri, bytesToBase64(bytes), {
-      encoding: FS.EncodingType.Base64,
-    });
+    await writeCacheBlob(blobId, (part) =>
+      FS.writeAsStringAsync(part, bytesToBase64(bytes), {
+        encoding: FS.EncodingType.Base64,
+      }),
+    );
     return bytes;
   } catch {
     return null;
@@ -367,10 +374,52 @@ export async function writeMobileBlobBytes(
   bytes: Uint8Array,
 ): Promise<void> {
   await FS.makeDirectoryAsync(BLOB_CACHE_DIR, { intermediates: true });
-  const cacheUri = `${BLOB_CACHE_DIR}${blobId}`;
-  await FS.writeAsStringAsync(cacheUri, bytesToBase64(bytes), {
-    encoding: FS.EncodingType.Base64,
+  await writeCacheBlob(blobId, (part) =>
+    FS.writeAsStringAsync(part, bytesToBase64(bytes), {
+      encoding: FS.EncodingType.Base64,
+    }),
+  );
+}
+
+/** Opens the system share sheet. The cache names files by hash, so a properly named copy goes out. */
+export async function shareQuantaFile(att: QuantaAttachment, uri: string): Promise<void> {
+  if (!(await Sharing.isAvailableAsync())) throw new Error("File sharing is unavailable.");
+  const folder = `${FS.cacheDirectory}shared/${att.blobId}/`;
+  const named = folder + (att.name.replace(/[\\/\x00-\x1f]/g, "_").slice(0, 80) || "attachment");
+  await FS.makeDirectoryAsync(folder, { intermediates: true });
+  await FS.copyAsync({ from: uri, to: named });
+  await Sharing.shareAsync(named, { mimeType: att.mimeType, dialogTitle: att.name });
+}
+
+/** Uploads attachments the server doesn't have yet, e.g. ones added while offline. */
+export async function uploadMobileBlobs(options: {
+  dbName: string;
+  attachments: readonly QuantaAttachment[];
+  blobs: QuantaBlobClient;
+  isCancelled: () => boolean;
+}): Promise<void> {
+  const key = UPLOADED_PREFIX + options.dbName;
+  let known: unknown = null;
+  try {
+    known = JSON.parse((await AsyncStorage.getItem(key)) ?? "[]");
+  } catch {
+    /* Start over: the server is asked again which files it has. */
+  }
+  const onServer = new Set<string>(Array.isArray(known) ? known : []);
+  const changed = await uploadPendingBlobs({
+    attachments: options.attachments,
+    blobs: options.blobs,
+    onServer,
+    isCancelled: options.isCancelled,
+    readLocal: async ({ blobId }) => {
+      const uri = `${BLOB_CACHE_DIR}${blobId}`;
+      if (!(await FS.getInfoAsync(uri)).exists) return null;
+      return base64ToBytes(
+        await FS.readAsStringAsync(uri, { encoding: FS.EncodingType.Base64 }),
+      );
+    },
   });
+  if (changed) await AsyncStorage.setItem(key, JSON.stringify([...onServer]));
 }
 
 /**
@@ -543,6 +592,7 @@ export async function migrateLegacyMobileSingularity(
 
       if (hasLocalQuanta && cand.name !== targetDbName) {
         const res = await mergeLocalQuantaDump(db, {
+          sidebarGroups: await readDocs<SidebarGroupRecord>("c_quanta_sidebar_groups"),
           projects: await readDocs<ProjectRecord>("c_quanta_projects"),
           sections: await readDocs<SectionRecord>("c_quanta_sections"),
           items: await readDocs<QuantaRecord>("c_quanta_items"),

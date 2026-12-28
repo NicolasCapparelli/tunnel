@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowDownLeft,
   ArrowUp,
@@ -7,21 +7,34 @@ import {
   Copy,
   Download,
   FolderDown,
-  Maximize2,
+  Images,
   Paperclip,
   RefreshCw,
   Search,
   Trash2,
   X,
 } from "lucide-react";
-import type { Attachment, Transfer } from "@quanta/shared";
+import { validateAttachments, type Transfer } from "@quanta/shared";
+import { formatWhen } from "@quanta/shared/feed";
 import type { AppIconId } from "@quanta/shared/quanta";
 import { getAppIconSrc } from "./app-icons";
-import { bridge, type Snapshot } from "./bridge";
+import {
+  draftsFromFiles,
+  pickDraftAttachments,
+  releaseDrafts,
+  toTunnelAttachment,
+  useLazyImages,
+  useSendId,
+  type DraftAttachment,
+} from "./attachments";
+import { bridge, errorText, type Snapshot } from "./bridge";
+import { Dialog, PhotoViewer, isDialogOpen } from "./Dialog";
+import LinkedText from "./LinkedText";
 
 interface TunnelViewProps {
   snapshot: Snapshot;
   appIcon?: AppIconId;
+  onCopyText: (text: string) => void;
   onNotify: (msg: string) => void;
   onOpenSettings: () => void;
 }
@@ -34,18 +47,27 @@ function TunnelEmptyLogo({ appIcon }: { appIcon?: AppIconId }) {
   );
 }
 
+// Kept while other tabs are open, so looking something up doesn't lose what you were sending.
+let unsent: { text: string; attachments: DraftAttachment[] } = { text: "", attachments: [] };
+
 export default function TunnelView({
   snapshot,
   appIcon,
+  onCopyText,
   onNotify,
   onOpenSettings,
 }: TunnelViewProps) {
-  const [text, setText] = useState("");
-  const [attachments, setAttachments] = useState<(Attachment & { preview?: string })[]>([]);
+  const [text, setText] = useState(unsent.text);
+  const [attachments, setAttachments] = useState(unsent.attachments);
+  useEffect(() => {
+    unsent = { text, attachments };
+  }, [text, attachments]);
+  const sendId = useSendId();
   const [sending, setSending] = useState(false);
   const [filter, setFilter] = useState<"received" | "sent" | "all">("received");
   const [search, setSearch] = useState("");
-  const [previews, setPreviews] = useState<Record<string, string>>({});
+  const [clearing, setClearing] = useState(false);
+  const [dropping, setDropping] = useState(false);
   const [viewer, setViewer] = useState<{ url: string; name: string } | null>(null);
   const [expanded, setExpanded] = useState<Transfer | null>(null);
 
@@ -61,61 +83,83 @@ export default function TunnelView({
     });
   }, [snapshot.history, filter, search]);
 
-  useEffect(() => {
-    let active = true;
-    const missing: Array<{ id: string; index: number; key: string }> = [];
-    for (const t of filtered.slice(0, 30)) {
-      (t.attachments ?? []).forEach((a, index) => {
-        if (a.mimeType.startsWith("image/")) {
-          const key = `${t.id}:${index}`;
-          if (!previews[key]) missing.push({ id: t.id, index, key });
-        }
-      });
+  const thumbs = useMemo(
+    () =>
+      filtered.slice(0, 30).flatMap((t) =>
+        (t.attachments ?? []).flatMap((a, index) =>
+          a.mimeType.startsWith("image/")
+            ? [{ key: `${t.id}:${index}`, source: { id: t.id, index } }]
+            : [],
+        ),
+      ),
+    [filtered],
+  );
+  const previews = useLazyImages(
+    thumbs,
+    useCallback(({ id, index }) => bridge.previewAttachment(id, index, false), []),
+  );
+
+  /** Runs an action, saying why when it fails. */
+  const attempt = async (work: () => Promise<unknown>, fallback: string, done?: string) => {
+    try {
+      await work();
+      if (done) onNotify(done);
+      return true;
+    } catch (e) {
+      onNotify(errorText(e, fallback));
+      return false;
     }
-    if (missing.length === 0) return;
-    void (async () => {
-      for (const m of missing) {
-        try {
-          const dataUrl = await bridge.previewAttachment(m.id, m.index, false);
-          if (active) {
-            setPreviews((prev) => (prev[m.key] ? prev : { ...prev, [m.key]: dataUrl }));
-          }
-        } catch {
-          /* Ignore thumbnail failure. */
-        }
+  };
+
+  const addDrafts = (load: () => Promise<DraftAttachment[]>) =>
+    attempt(async () => {
+      const added = await load();
+      try {
+        validateAttachments(
+          [...attachments, ...added].map((a) => ({ ...a, uri: a.uri ?? a.name })),
+        );
+      } catch (e) {
+        releaseDrafts(added);
+        throw e;
       }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [filtered, previews]);
+      setAttachments((prev) => [...prev, ...added]);
+    }, "Could not attach files.");
+
+  const removeDraft = (index: number) => {
+    releaseDrafts(attachments.slice(index, index + 1));
+    setAttachments((prev) => prev.filter((_, i) => i !== index));
+  };
+
+  const canSend =
+    snapshot.connected && !sending && Boolean(text.trim() || attachments.length > 0);
 
   const sendNow = async () => {
-    if (sending) return;
-    if (!text.trim() && attachments.length === 0) return;
+    if (!canSend) return;
     setSending(true);
-    try {
-      const id = crypto.randomUUID();
-      await bridge.send(
-        text.trim(),
-        id,
-        attachments.map(({ preview: _p, ...rest }) => rest),
-      );
-      setText("");
-      setAttachments([]);
-      onNotify(`Tunneled to ${snapshot.peerName ?? "Phone"}.`);
-    } catch (e) {
-      onNotify(e instanceof Error ? e.message : "Tunnel transfer failed.");
-    } finally {
-      setSending(false);
-    }
+    await attempt(
+      async () => {
+        await bridge.send(
+          text.trim(),
+          sendId.idFor(text.trim(), attachments),
+          await Promise.all(attachments.map(toTunnelAttachment)),
+        );
+        sendId.reset();
+        releaseDrafts(attachments);
+        unsent = { text: "", attachments: [] };
+        setText("");
+        setAttachments([]);
+      },
+      "Tunnel transfer failed.",
+      `Tunneled to ${snapshot.peerName ?? "your phone"}.`,
+    );
+    setSending(false);
   };
 
   // Global Cmd/Ctrl+Enter support matching classic Tunnel desktop UX
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-        if (text.trim() || attachments.length > 0) {
+        if (canSend && !isDialogOpen()) {
           e.preventDefault();
           void sendNow();
         }
@@ -125,14 +169,8 @@ export default function TunnelView({
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  const retryTransfer = async (t: Transfer) => {
-    try {
-      await bridge.send(t.text, t.id, t.attachments ?? []);
-      onNotify("Transfer delivered.");
-    } catch (e) {
-      onNotify(e instanceof Error ? e.message : "Retry failed.");
-    }
-  };
+  const saveOne = (id: string, index: number) =>
+    void attempt(() => bridge.saveAttachment(id, index), "Could not save this file.");
 
   const draftPhotos = attachments
     .map((a, idx) => ({ a, idx }))
@@ -156,10 +194,25 @@ export default function TunnelView({
           )}
         </div>
 
-        <div className="classic-composer-surface">
-          {!text && attachments.length === 0 && (
-            <TunnelEmptyLogo appIcon={appIcon} />
-          )}
+        <div
+          className={"classic-composer-surface" + (dropping ? " dropping" : "")}
+          onDragOver={(e) => {
+            if (!e.dataTransfer.types.includes("Files")) return;
+            e.preventDefault();
+            setDropping(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+          }}
+          onDrop={(e) => {
+            setDropping(false);
+            const files = Array.from(e.dataTransfer.files);
+            if (!files.length) return;
+            e.preventDefault();
+            void addDrafts(() => draftsFromFiles(files));
+          }}
+        >
+          {!text && attachments.length === 0 && <TunnelEmptyLogo appIcon={appIcon} />}
 
           {draftPhotos.length > 0 && (
             <div className="classic-photo-stack">
@@ -169,9 +222,8 @@ export default function TunnelView({
                   <button
                     type="button"
                     className="classic-print-x"
-                    onClick={() =>
-                      setAttachments((prev) => prev.filter((_, i) => i !== idx))
-                    }
+                    aria-label={`Remove ${a.name}`}
+                    onClick={() => removeDraft(idx)}
                   >
                     <X size={12} />
                   </button>
@@ -189,9 +241,8 @@ export default function TunnelView({
                   <button
                     type="button"
                     className="prism-att-remove"
-                    onClick={() =>
-                      setAttachments((prev) => prev.filter((_, i) => i !== idx))
-                    }
+                    aria-label={`Remove ${a.name}`}
+                    onClick={() => removeDraft(idx)}
                   >
                     <X size={13} />
                   </button>
@@ -204,33 +255,23 @@ export default function TunnelView({
             className="classic-tunnel-textarea"
             placeholder="Ready to stochastically appear somewhere else?"
             value={text}
+            aria-label="Text to tunnel"
+            autoFocus
             onChange={(e) => setText(e.target.value)}
+            onPaste={(e) => {
+              const files = Array.from(e.clipboardData.files);
+              // Office apps add a picture of the copied text; the text is what's wanted then.
+              if (!files.length || e.clipboardData.types.includes("text/html")) return;
+              e.preventDefault();
+              void addDrafts(() => draftsFromFiles(files));
+            }}
           />
 
           <div className="classic-composer-tools">
             <button
               type="button"
               className="prism-tool-btn"
-              onClick={async () => {
-                try {
-                  const picked = await bridge.pickAttachments();
-                  const withPrev = await Promise.all(
-                    picked.map(async (a) => {
-                      if (a.mimeType.startsWith("image/") && a.uri) {
-                        try {
-                          return { ...a, preview: await bridge.previewDraft(a.uri) };
-                        } catch {
-                          return a;
-                        }
-                      }
-                      return a;
-                    }),
-                  );
-                  setAttachments((prev) => [...prev, ...withPrev]);
-                } catch (e) {
-                  onNotify(e instanceof Error ? e.message : "Could not attach files.");
-                }
-              }}
+              onClick={() => void addDrafts(pickDraftAttachments)}
             >
               <Paperclip size={16} /> Attach
             </button>
@@ -241,8 +282,9 @@ export default function TunnelView({
                 try {
                   const clip = await bridge.readClipboard();
                   if (clip) setText((prev) => (prev ? `${prev}\n${clip}` : clip));
+                  else onNotify("There’s no text on the clipboard.");
                 } catch {
-                  /* Ignore */
+                  onNotify("There’s no text on the clipboard. Press ⌘V to paste an image.");
                 }
               }}
             >
@@ -253,7 +295,8 @@ export default function TunnelView({
           <button
             type="button"
             className="classic-tunnel-send"
-            disabled={sending || !snapshot.connected || (!text.trim() && attachments.length === 0)}
+            disabled={!canSend}
+            title={snapshot.connected ? undefined : "Your phone isn’t connected"}
             onClick={() => void sendNow()}
           >
             <ArrowUp size={18} />
@@ -272,10 +315,8 @@ export default function TunnelView({
               type="button"
               className="card-icon-btn"
               title="Clear history"
-              onClick={async () => {
-                await bridge.clearHistory();
-                onNotify("Tunnel history cleared.");
-              }}
+              aria-label="Clear history"
+              onClick={() => setClearing(true)}
             >
               <Trash2 size={15} />
             </button>
@@ -288,6 +329,7 @@ export default function TunnelView({
               <button
                 key={tab}
                 type="button"
+                aria-pressed={filter === tab}
                 className={filter === tab ? "active" : ""}
                 onClick={() => setFilter(tab)}
               >
@@ -300,6 +342,7 @@ export default function TunnelView({
             <input
               type="search"
               placeholder="Search…"
+              aria-label="Search transfers"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -308,7 +351,13 @@ export default function TunnelView({
 
         <div className="history-list">
           {filtered.length === 0 ? (
-            <div className="feed-empty">No transfers yet.</div>
+            <p className="feed-empty">
+              {search.trim()
+                ? "Nothing matches your search."
+                : filter === "all"
+                  ? "No transfers yet."
+                  : `Nothing ${filter} yet.`}
+            </p>
           ) : (
             filtered.map((item) => {
               const images = (item.attachments ?? [])
@@ -320,101 +369,17 @@ export default function TunnelView({
 
               return (
                 <article key={item.id} className="quanta-card">
-                  <div className="quanta-card-top">
-                    <span className="quanta-meta">
-                      <span
-                        className={
-                          "status-dot " +
-                          (item.status === "failed" ? "offline" : "online")
-                        }
-                      />
-                      {item.direction === "received" ? (
-                        <ArrowDownLeft size={13} />
-                      ) : (
-                        <ArrowUpRight size={13} />
-                      )}
-                      {item.peer} ·{" "}
-                      {new Date(item.createdAt).toLocaleTimeString([], {
-                        hour: "numeric",
-                        minute: "2-digit",
-                      })}
-                      {item.savePathAlias ? ` · /${item.savePathAlias}` : ""}
-                    </span>
-                    <div className="quanta-card-actions">
-                      {item.text.length > 220 && (
-                        <button
-                          type="button"
-                          className="card-icon-btn"
-                          title="Expand"
-                          onClick={() => setExpanded(item)}
-                        >
-                          <Maximize2 size={14} />
-                        </button>
-                      )}
-                      {item.status === "failed" && item.direction === "sent" && (
-                        <button
-                          type="button"
-                          className="card-icon-btn"
-                          title="Retry"
-                          onClick={() => void retryTransfer(item)}
-                        >
-                          <RefreshCw size={14} />
-                        </button>
-                      )}
-                      {item.text && (
-                        <button
-                          type="button"
-                          className="card-icon-btn"
-                          title="Copy text"
-                          onClick={async () => {
-                            await bridge.copy(item.text);
-                            onNotify("Copied.");
-                          }}
-                        >
-                          <Copy size={14} />
-                        </button>
-                      )}
-                      {images.length === 1 && (
-                        <button
-                          type="button"
-                          className="card-icon-btn"
-                          title="Copy image"
-                          onClick={async () => {
-                            try {
-                              await bridge.copyAttachment(item.id, images[0].index);
-                              onNotify("Image copied.");
-                            } catch (e) {
-                              onNotify(e instanceof Error ? e.message : "Copy failed.");
-                            }
-                          }}
-                        >
-                          <Copy size={14} />
-                        </button>
-                      )}
-                      {images.length > 1 && (
-                        <button
-                          type="button"
-                          className="card-icon-btn"
-                          title="Save all photos to folder"
-                          onClick={async () => {
-                            try {
-                              await bridge.saveAllPhotos(item.id);
-                              onNotify("Photos saved.");
-                            } catch (e) {
-                              onNotify(e instanceof Error ? e.message : "Save failed.");
-                            }
-                          }}
-                        >
-                          <FolderDown size={14} />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
                   {item.text && (
                     <div className="quanta-card-text">
-                      {item.text.length > 220 ? `${item.text.slice(0, 220)}…` : item.text}
+                      <LinkedText
+                        text={item.text.length > 220 ? `${item.text.slice(0, 220)}…` : item.text}
+                      />
                     </div>
+                  )}
+                  {item.text.length > 220 && (
+                    <button type="button" className="quiet-link" onClick={() => setExpanded(item)}>
+                      Show all
+                    </button>
                   )}
 
                   {images.length > 0 && (
@@ -427,30 +392,29 @@ export default function TunnelView({
                             <button
                               type="button"
                               className="quanta-print"
+                              aria-label={`Open ${a.name}`}
                               onClick={async () => {
-                                try {
-                                  const full = await bridge.previewAttachment(
-                                    item.id,
-                                    index,
-                                    true,
-                                  );
-                                  setViewer({ url: full, name: a.name });
-                                } catch {
-                                  if (url) setViewer({ url, name: a.name });
-                                }
+                                const full = await bridge
+                                  .previewAttachment(item.id, index, true)
+                                  .catch(() => url);
+                                if (full) setViewer({ url: full, name: a.name });
+                                else onNotify(`${a.name} is no longer available.`);
                               }}
                             >
                               {url ? (
                                 <img src={url} alt={a.name} />
                               ) : (
-                                <span className="print-loading">Loading…</span>
+                                <span className="print-loading">
+                                  {url === null ? "Unavailable" : "Loading…"}
+                                </span>
                               )}
                             </button>
                             <button
                               type="button"
                               className="print-save-btn"
                               title="Save image"
-                              onClick={() => void bridge.saveAttachment(item.id, index)}
+                              aria-label={`Save ${a.name}`}
+                              onClick={() => saveOne(item.id, index)}
                             >
                               <Download size={12} />
                             </button>
@@ -467,7 +431,8 @@ export default function TunnelView({
                           key={`${item.id}:f:${index}`}
                           type="button"
                           className="quanta-file-pill"
-                          onClick={() => void bridge.saveAttachment(item.id, index)}
+                          title={`Save ${a.name}`}
+                          onClick={() => saveOne(item.id, index)}
                         >
                           <Paperclip size={13} />
                           <span>{a.name}</span>
@@ -476,6 +441,87 @@ export default function TunnelView({
                       ))}
                     </div>
                   )}
+
+                  <div className="quanta-meta">
+                    {item.direction === "received" ? (
+                      <ArrowDownLeft size={12} aria-label="Received from" />
+                    ) : (
+                      <ArrowUpRight size={12} aria-label="Sent to" />
+                    )}
+                    <span>{item.peer}</span>
+                    <time title={new Date(item.createdAt).toLocaleString()}>
+                      {formatWhen(item.createdAt)}
+                    </time>
+                    {item.savePathAlias && <span>/{item.savePathAlias}</span>}
+                    {item.status === "failed" && (
+                      <span className="failed-note">
+                        Not delivered
+                        {item.direction === "sent" && (
+                          <button
+                            type="button"
+                            className="quiet-link"
+                            disabled={!snapshot.connected}
+                            onClick={() =>
+                              void attempt(
+                                () => bridge.send(item.text, item.id, item.attachments ?? []),
+                                "Retry failed.",
+                                "Transfer delivered.",
+                              )
+                            }
+                          >
+                            <RefreshCw size={12} /> Retry
+                          </button>
+                        )}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="quanta-card-actions">
+                    {item.text && (
+                      <button
+                        type="button"
+                        className="card-icon-btn"
+                        title="Copy text"
+                        aria-label="Copy text"
+                        onClick={() => onCopyText(item.text)}
+                      >
+                        <Copy size={14} />
+                      </button>
+                    )}
+                    {images.length === 1 && (
+                      <button
+                        type="button"
+                        className="card-icon-btn"
+                        title="Copy image"
+                        aria-label="Copy image"
+                        onClick={() =>
+                          void attempt(
+                            () => bridge.copyAttachment(item.id, images[0].index),
+                            "Could not copy this image.",
+                            "Image copied.",
+                          )
+                        }
+                      >
+                        <Images size={14} />
+                      </button>
+                    )}
+                    {images.length > 1 && (
+                      <button
+                        type="button"
+                        className="card-icon-btn"
+                        title="Save all photos to a folder"
+                        aria-label="Save all photos to a folder"
+                        onClick={() =>
+                          void attempt(
+                            () => bridge.saveAllPhotos(item.id),
+                            "Could not save these photos.",
+                          )
+                        }
+                      >
+                        <FolderDown size={14} />
+                      </button>
+                    )}
+                  </div>
                 </article>
               );
             })
@@ -484,42 +530,37 @@ export default function TunnelView({
       </div>
 
       {expanded && (
-        <div className="quanta-modal-scrim" onClick={() => setExpanded(null)}>
-          <div className="quanta-modal wide" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header-row">
-              <h3>{expanded.peer}</h3>
-              <button type="button" className="card-icon-btn" onClick={() => setExpanded(null)}>
-                <X size={16} />
-              </button>
-            </div>
-            <div className="expanded-text">{expanded.text}</div>
-            <div className="quanta-modal-actions">
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={async () => {
-                  await bridge.copy(expanded.text);
-                  onNotify("Copied.");
-                }}
-              >
-                <Copy size={14} /> Copy
-              </button>
-              <button type="button" className="btn-primary" onClick={() => setExpanded(null)}>
-                Close
-              </button>
-            </div>
+        <Dialog
+          title={`${expanded.direction === "received" ? "From" : "To"} ${expanded.peer}`}
+          wide
+          confirmLabel="Copy"
+          closeLabel="Close"
+          onConfirm={() => onCopyText(expanded.text)}
+          onClose={() => setExpanded(null)}
+        >
+          <div className="expanded-text">
+            <LinkedText text={expanded.text} />
           </div>
-        </div>
+        </Dialog>
       )}
 
-      {viewer && (
-        <div className="photo-viewer-scrim" onClick={() => setViewer(null)}>
-          <div className="photo-viewer-frame" onClick={(e) => e.stopPropagation()}>
-            <img src={viewer.url} alt={viewer.name} />
-            <div className="photo-viewer-caption">{viewer.name}</div>
-          </div>
-        </div>
+      {clearing && (
+        <Dialog
+          title="Clear Tunnel history?"
+          confirmLabel="Clear"
+          danger
+          onConfirm={() =>
+            attempt(bridge.clearHistory, "Could not clear the history.", "Tunnel history cleared.")
+          }
+          onClose={() => setClearing(false)}
+        >
+          <p className="modal-copy">
+            Removes every transfer listed here from this computer. Your quanta aren’t affected.
+          </p>
+        </Dialog>
       )}
+
+      {viewer && <PhotoViewer {...viewer} onClose={() => setViewer(null)} />}
     </div>
   );
 }

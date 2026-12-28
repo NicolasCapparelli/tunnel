@@ -498,6 +498,8 @@ export class QuantaSyncBackend implements SyncBackend {
       stop();
       if (this.hints.listenerCount === 0) {
         this.hintRun++;
+        // The cancelled loop no longer owns this flag, so a later subscriber can start a new one.
+        this.running = false;
         try {
           this.socket?.close();
         } catch {
@@ -512,6 +514,11 @@ export class QuantaSyncBackend implements SyncBackend {
     this.running = true;
     const run = ++this.hintRun;
     let backoffMs = 1500;
+    const pause = async () => {
+      if (this.disposed || run !== this.hintRun || this.hints.listenerCount === 0) return;
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+      backoffMs = Math.min(backoffMs * 2, 12_000);
+    };
     try {
       while (!this.disposed && this.hints.listenerCount > 0 && run === this.hintRun) {
         try {
@@ -523,6 +530,7 @@ export class QuantaSyncBackend implements SyncBackend {
           }>("POST", "/v1/hint-ticket", {});
           if (this.disposed || run !== this.hintRun) break;
           const socketUrl = buildHintsSocketUrl(this.endpoint, account, ticket);
+          let openedAt = 0;
           await new Promise<void>((resolve, reject) => {
             let settled = false;
             const finish = (err?: Error) => {
@@ -544,7 +552,7 @@ export class QuantaSyncBackend implements SyncBackend {
             }, DEFAULT_WS_OPEN_TIMEOUT_MS);
             socket.onopen = () => {
               clearTimeout(openTimer);
-              backoffMs = 1500;
+              openedAt = Date.now();
             };
             socket.onmessage = (event) => {
               try {
@@ -566,11 +574,12 @@ export class QuantaSyncBackend implements SyncBackend {
               finish(new TransientBackendError("Realtime connection failed."));
             };
           });
+          // Only a connection that lasted earns a fast reconnect; a server that accepts and
+          // immediately closes must not put the client in a tight loop.
+          if (openedAt && Date.now() - openedAt > 10_000) backoffMs = 1500;
+          await pause();
         } catch {
-          if (!this.disposed && run === this.hintRun && this.hints.listenerCount > 0) {
-            await new Promise((resolve) => setTimeout(resolve, backoffMs));
-            backoffMs = Math.min(backoffMs * 2, 12_000);
-          }
+          await pause();
         }
         if (this.socket && run === this.hintRun) this.socket = null;
       }
@@ -788,6 +797,53 @@ export class QuantaBlobClient {
     }
     return new Uint8Array(await response.arrayBuffer());
   }
+}
+
+/**
+ * Uploads attachments that were captured while the server was unreachable (or before signing in),
+ * so other devices can open them. `onServer` remembers confirmed blobs and is updated in place.
+ * Returns true when it changed. Stops quietly if the server can't be reached.
+ */
+export async function uploadPendingBlobs(options: {
+  attachments: readonly QuantaAttachment[];
+  blobs: Pick<QuantaBlobClient, "exists" | "upload">;
+  onServer: Set<string>;
+  readLocal: (attachment: QuantaAttachment) => Promise<Uint8Array | null>;
+  isCancelled?: () => boolean;
+}): Promise<boolean> {
+  const { blobs, onServer, readLocal } = options;
+  const checked = new Set<string>();
+  let changed = false;
+  for (const attachment of options.attachments) {
+    const { blobId } = attachment;
+    if (options.isCancelled?.()) break;
+    if (onServer.has(blobId) || checked.has(blobId)) continue;
+    checked.add(blobId);
+    let present: boolean;
+    try {
+      present = await blobs.exists(blobId);
+    } catch {
+      break;
+    }
+    if (!present) {
+      try {
+        const bytes = await readLocal(attachment);
+        if (!bytes) continue;
+        await blobs.upload({
+          blobId,
+          bytes,
+          mimeType: attachment.mimeType,
+          sha256: attachment.sha256,
+        });
+      } catch {
+        // One unreadable or rejected file must not block the others.
+        continue;
+      }
+    }
+    onServer.add(blobId);
+    changed = true;
+  }
+  return changed;
 }
 
 export interface QuantaRuntime {
@@ -1233,30 +1289,13 @@ export async function renameProject(
   });
 }
 
+/** Moves a project under another project (or to the top level), after its new siblings. */
 export async function moveProject(
   db: EntanglementDb,
   projectId: string,
   newParentId: string | null,
 ): Promise<void> {
-  await db.write(async (tx) => {
-    const all = await tx.query(quantaProjects).get();
-    if (!all.some((p) => p.id === projectId)) {
-      throw new Error("Project no longer exists.");
-    }
-    if (newParentId) {
-      const descendants = collectDescendantProjectIds(projectId, all);
-      if (descendants.includes(newParentId)) {
-        throw new Error("Cannot move a project inside itself.");
-      }
-      if (!all.some((p) => p.id === newParentId)) {
-        throw new Error("Target parent project not found.");
-      }
-    }
-    await tx.patch(quantaProjects, projectId, {
-      parentId: newParentId,
-      updatedAt: Date.now(),
-    });
-  });
+  await arrangeProject(db, { projectId, parentId: newParentId, groupId: null });
 }
 
 export async function setProjectDefaultSection(
@@ -2056,6 +2095,7 @@ export async function importLegacySingularity(
 }
 
 export interface LocalQuantaDump {
+  sidebarGroups?: SidebarGroupRecord[];
   projects: ProjectRecord[];
   sections: SectionRecord[];
   items: QuantaRecord[];
@@ -2071,6 +2111,7 @@ export async function mergeLocalQuantaDump(
   let quantaImported = 0;
   let skippedExisting = 0;
   if (
+    (dump.sidebarGroups?.length ?? 0) === 0 &&
     dump.projects.length === 0 &&
     dump.sections.length === 0 &&
     dump.items.length === 0 &&
@@ -2080,6 +2121,12 @@ export async function mergeLocalQuantaDump(
   }
 
   await db.write(async (tx) => {
+    const knownGroups = new Set((await tx.query(quantaSidebarGroups).get()).map((g) => g.id));
+    for (const group of dump.sidebarGroups ?? []) {
+      if (knownGroups.has(group.id)) continue;
+      await tx.put(quantaSidebarGroups, group);
+      knownGroups.add(group.id);
+    }
     const existingProjects = new Set((await tx.query(quantaProjects).get()).map((p) => p.id));
     const existingSections = new Set((await tx.query(quantaSections).get()).map((s) => s.id));
     const existingItems = new Set((await tx.query(quantaItems).get()).map((q) => q.id));
@@ -2090,7 +2137,11 @@ export async function mergeLocalQuantaDump(
         skippedExisting++;
         continue;
       }
-      await tx.put(quantaProjects, project);
+      await tx.put(quantaProjects, {
+        ...project,
+        groupId:
+          project.groupId && knownGroups.has(project.groupId) ? project.groupId : null,
+      });
       existingProjects.add(project.id);
       projectsImported++;
     }

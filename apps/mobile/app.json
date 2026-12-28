@@ -2,14 +2,14 @@
   "expo": {
     "name": "Quanta",
     "slug": "quanta",
-    "version": "0.2.1",
+    "version": "0.2.2",
     "scheme": "quanta",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
     "icon": "../desktop/src-tauri/icons/icon.png",
     "android": {
       "package": "app.tunnel.mobile",
-      "versionCode": 2,
+      "versionCode": 3,
       "permissions": [
         "CAMERA"
       ],

@@ -153,16 +153,13 @@ class TunnelLinkModule : Module() {
         "refracted" to "app.tunnel.mobile.LauncherRefracted",
         "core" to "app.tunnel.mobile.LauncherCore",
       )
-      val activeKey = if (aliases.containsKey(iconId)) iconId else "quantum"
-      for ((key, cls) in aliases) {
-        val state = if (key == activeKey) {
-          android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-        } else {
-          android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-        }
-        pm.setComponentEnabledSetting(
-          android.content.ComponentName(c.packageName, cls),
-          state,
+      val active = if (iconId in aliases) iconId else "quantum"
+      // Enable the new icon before disabling the others, so the launcher always has one.
+      for (key in aliases.keys.sortedByDescending { it == active }) {
+        c.packageManager.setComponentEnabledSetting(
+          android.content.ComponentName(c.packageName, aliases.getValue(key)),
+          if (key == active) android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+          else android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
           android.content.pm.PackageManager.DONT_KILL_APP,
         )
       }

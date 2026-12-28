@@ -41,3 +41,26 @@ Selected 2026-12-26: Quanta retains the Dusk / Aurora visual language, semantic 
 - **Prism composer:** Opens by default to a spacious multi-input Dusk card with an above-input autocomplete menu (`@` projects/subprojects showing full tree paths + on-the-fly creation, `#` contextual in-project sections defaulting to `Ideas`, `>` paired devices and approved save-path aliases). Desktop renders atomic Discord-style inline pills (`@↳ Sub` for subprojects with full-path tooltip); Android highlights tokens inline inside `TextInput` paired with a live removable pill strip inside the composer card. Action bar provides Attach, OCR (Android), Camera (Android), Paste, and a reserved slot for future built-in dictation.
 - **Obsidian-style project drawer:** Configurable Left or Right in Settings (dockable/collapsible sidebar on macOS with smooth horizontal CSS slide transition; native-driver slide-in/slide-out drawer with synchronized backdrop fade on Android, respecting reduced motion) pinning **Singularity** above a nested collapsible Projects/Subprojects tree. Sections are omitted from the drawer and appear as horizontal tabs/chips only once a project is opened.
 - **Visual/interaction verification:** Automated typechecks, unit/server/Rust tests, and native builds are agent-verified; visual/device checks remain user-owned (H22).
+
+## Calm hierarchy (2026-12-27)
+
+User direction: opening any view should lead the eye to the latest quanta and the input field, and within a quanta to its text. Prominence comes from size, contrast and surface, not bold type.
+- **Raised surface** (`--paper` / `c.paper`) is for everything that lies on the page: every quanta, the composer and every control. The latest quanta leads through larger text and a deeper shadow, not by being the only card.
+- **Full ink** is for quanta text and names being chosen. Time, place, counts, icons and hints use the muted token (`onSurfaceVariant`; light Mineral is `#5a6b64`, kept at 4.5:1 or better).
+- **Accent** is for the ready send button, a drop target and a dialog's main action, not for decoration or selection.
+- **Selected, hover, pressed and track states** on a raised panel use `--inset` / `c.inset`. In light mode `--deep` equals `--paper`, so it cannot mark a state there.
+- Controls that repeat on every row stay borderless and muted. Uppercase labels, badges and count pills are avoided.
+- Destructive actions ask first. Dialogs, menus and segmented controls use the shared primitives in each app.
+
+## One voice and the dotted page (2026-12-27)
+
+From two rounds of phone feedback. It builds on Calm hierarchy, which still decides what is inked and accented. The user tried and rejected serif titles, older quanta without a card, and flat surface-coloured buttons and pills on the dots.
+- **DM Sans carries everything.** Titles stand out through size and weight. Sizes: [type.ts](../../apps/mobile/src/type.ts) on Android, [style.css](../../apps/desktop/src/style.css) on desktop.
+- **The dot field is the page.** It is drawn once, behind every view, with an 18 px pitch. The Android status bar and the desktop top bar and sidebar are flat, and nothing slides over the status bar.
+- **Nothing on the page is a flat patch.** A control on the dots is a raised object: paper, hairline and a small shadow (`c.raised`, `--shadow-raised`). Related icon buttons share one raised tray. A segmented control is the exception: an inset track with a raised thumb.
+- **Words on the page** get a clearing, where the dots fade out around them with no visible edge (`c.clearing`).
+- **Depth** is one hairline plus a soft tinted shadow: `shadowTap` for older quanta and a selected segment, `raised` for controls, `shadowLift` for the latest quanta and the composer, `shadowUp` for the bottom bar ([colors.ts](../../apps/mobile/src/colors.ts)).
+- **Inside a panel,** inputs are filled and secondary buttons are outlined pills on Android, so the two are not confused.
+- **Objects follow the finger.** The prism's near face moves with the drag, and it keeps drifting the way it was last spun.
+- **Motion never waits for React.** Whatever slides is a finished picture (hardware layer) moved by the native driver, and the prism stops drawing while the drawer is out.
+- **The prism is clear glass** tinted by the theme. One shader, [prism.ts](../../packages/shared/src/prism.ts), draws it on both apps; a send enters as a beam and leaves as a spectrum.

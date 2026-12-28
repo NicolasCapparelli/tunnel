@@ -1,5 +1,6 @@
-import { useEffect, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import {
+  Alert,
   Image,
   Modal,
   Pressable,
@@ -23,30 +24,22 @@ import {
   SlidersHorizontal,
   Trash2,
 } from "lucide-react-native";
-import {
-  useAuroraController,
-  useAuroraTokens,
-  nativeColor,
-} from "@aurora/react-native";
-import {
-  themes,
-  themeSelection,
-  type ThemePreferences,
-} from "@quanta/shared/theme";
+import { useAuroraController } from "@aurora/react-native";
+import { themes, themeSelection, type ThemePreferences } from "@quanta/shared/theme";
 import {
   loginToQuantaServer,
   verifyQuantaToken,
   type QuantaAuthRecord,
   type QuantaSettings,
 } from "@quanta/shared/quanta";
-import {
-  parsePairing,
-  type ConnectionStatus,
-  type Credentials,
-} from "@quanta/shared";
+import type { RelayDeviceInfo } from "@quanta/shared/relay";
+import { parsePairing, type ConnectionStatus, type Credentials } from "@quanta/shared";
 import { setNativeAppIcon, type ShareSettings } from "./connection";
 import { MOBILE_APP_ICON_OPTIONS } from "./app-icons";
 import type { MigrationSummary } from "./quanta-mobile";
+import { useColors } from "./colors";
+import { type } from "./type";
+import { Segmented } from "./Segmented";
 
 type MobileSettingsPage =
   | "landing"
@@ -68,6 +61,7 @@ interface MobileSettingsViewProps {
   migrationSummary: MigrationSummary | null;
   deviceName: string;
   links: readonly Credentials[];
+  remoteDevices?: readonly RelayDeviceInfo[];
   statuses: Record<string, ConnectionStatus>;
   approvedPathsByServer: Record<string, string[]>;
   shareSettings: ShareSettings;
@@ -100,6 +94,7 @@ export default function MobileSettingsView({
   migrationSummary,
   deviceName,
   links,
+  remoteDevices = [],
   statuses,
   approvedPathsByServer,
   shareSettings,
@@ -120,18 +115,7 @@ export default function MobileSettingsView({
   onNotify,
 }: MobileSettingsViewProps) {
   const aurora = useAuroraController();
-  const tokens = useAuroraTokens();
-  const c = {
-    paper: nativeColor(tokens.surfaceContainer),
-    deep: nativeColor(tokens.surfaceContainerLow),
-    inset: nativeColor(tokens.surfaceContainerHighest),
-    ink: nativeColor(tokens.onSurface),
-    muted: nativeColor(tokens.onSurfaceVariant),
-    primary: nativeColor(tokens.primary),
-    onPrimary: nativeColor(tokens.onPrimary),
-    line: nativeColor(tokens.outlineVariant),
-    error: nativeColor(tokens.error),
-  };
+  const c = useColors();
 
   const [page, setPage] = useState<MobileSettingsPage>("landing");
   const [serverUrl, setServerUrl] = useState(
@@ -140,10 +124,13 @@ export default function MobileSettingsView({
   const [authMode, setAuthMode] = useState<"token" | "password">("token");
   const [credential, setCredential] = useState("");
   const [connecting, setConnecting] = useState(false);
+  const [migrating, setMigrating] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [nameInput, setNameInput] = useState(deviceName);
   const [scanning, setScanning] = useState(false);
-  const [scannedOnce, setScannedOnce] = useState(false);
+  // The camera reports the same code many times a second; state would update too late.
+  const scannedRef = useRef(false);
+  const [sectionInput, setSectionInput] = useState(settings.defaultSectionName);
   const [permission, requestPermission] = useCameraPermissions();
 
   useEffect(() => {
@@ -184,8 +171,7 @@ export default function MobileSettingsView({
       setCredential("");
       onNotify(`Connected to ${record.endpoint}`);
     } catch (e) {
-      const msg =
-        e instanceof Error ? e.message : "Could not connect to server.";
+      const msg = e instanceof Error ? e.message : "Could not connect to server.";
       setConnectError(msg);
       onNotify(msg);
     } finally {
@@ -199,9 +185,50 @@ export default function MobileSettingsView({
       onNotify("Camera permission is needed to scan a pairing QR.");
       return;
     }
-    setScannedOnce(false);
+    scannedRef.current = false;
     setScanning(true);
   };
+
+  const updateTheme = (next: ThemePreferences) => {
+    onUpdateTheme(next);
+    aurora.select(themeSelection(next));
+  };
+  const confirmDisconnect = () =>
+    Alert.alert(
+      "Disconnect from this server?",
+      "This phone stops syncing until you connect again.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Disconnect",
+          style: "destructive",
+          onPress: () =>
+            void onDisconnect().catch(() => onNotify("Could not disconnect.")),
+        },
+      ],
+    );
+  const confirmUnlink = (link: Credentials) =>
+    Alert.alert(
+      `Unlink ${link.desktopName}?`,
+      "You’ll need to scan a new code to use Tunnel with it again.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Unlink",
+          style: "destructive",
+          onPress: () => onUnlinkDesktop(link.serverId),
+        },
+      ],
+    );
+  const saveSectionName = () => {
+    const name = sectionInput.trim();
+    if (!name) setSectionInput(settings.defaultSectionName);
+    else if (name !== settings.defaultSectionName)
+      onUpdateSettings({ ...settings, defaultSectionName: name });
+  };
+  const trimmedName = nameInput.trim();
+  const canSaveName = Boolean(trimmedName) && trimmedName !== deviceName;
+  const canConnect = !connecting && Boolean(serverUrl.trim() && credential.trim());
 
   const currentThemeName =
     themes.find((t) => t.id === themePrefs.themeId)?.name ?? "Mineral";
@@ -215,22 +242,26 @@ export default function MobileSettingsView({
     }> = [
       {
         id: "server",
-        title: "Personal Server & Sync",
+        title: "Server & Sync",
         subtitle: auth
           ? `${auth.endpoint.replace(/^https?:\/\//, "")} · ${syncStatus}`
-          : "Not connected · local only",
+          : "Not connected. Quanta stay on this phone",
         Icon: Server,
       },
       {
         id: "prism",
         title: "Prism & Projects",
-        subtitle: `Drawer on ${settings.drawerSide} (this phone) · Default #${settings.defaultSectionName}`,
+        subtitle: `Drawer on the ${settings.drawerSide} · New quanta in /${settings.defaultSectionName}`,
         Icon: SlidersHorizontal,
       },
       {
         id: "tunnel",
         title: "Tunnel & Linked Desktops",
-        subtitle: `${links.length} desktop(s) linked · Rail ${sendLayout}`,
+        subtitle: links.length
+          ? links.map((l) => l.desktopName).join(", ")
+          : remoteDevices.length
+            ? `${remoteDevices.length} remote relay device(s)`
+            : "No desktop linked yet",
         Icon: Link2,
       },
       {
@@ -241,51 +272,57 @@ export default function MobileSettingsView({
       },
       {
         id: "data",
-        title: "Data & Migration",
-        subtitle: migrationSummary
-          ? `Imported ${migrationSummary.projectsImported} project(s), ${migrationSummary.quantaImported} quanta`
-          : "Legacy Singularity SQLite migrator",
+        title: "Backup & Older Data",
+        subtitle: migrationSummary?.quantaImported
+          ? `Backup / restore · Brought over ${migrationSummary.quantaImported} quanta`
+          : "Full JSON/ZIP backup, restore, and legacy migration",
         Icon: Database,
       },
     ];
 
     return (
       <ScrollView style={styles.scroll} contentContainerStyle={styles.content}>
-        <Text style={[styles.heading, { color: c.ink }]}>Settings</Text>
+        <Text style={[styles.heading, c.clearing, { color: c.ink }]}>
+          Settings
+        </Text>
         <View
           style={[
             styles.listCard,
-            { backgroundColor: c.paper, borderColor: c.line },
+            {
+              backgroundColor: c.paper,
+              borderColor: c.hairline,
+              boxShadow: c.shadowLift,
+            },
           ]}
         >
           {rows.map(({ id, title, subtitle, Icon }, idx) => (
             <Pressable
               key={id}
+              accessibilityRole="button"
               onPress={() => setPage(id)}
               style={({ pressed }) => [
                 styles.landingRow,
-                idx < rows.length - 1 && {
-                  borderBottomWidth: 1,
-                  borderBottomColor: c.line,
-                },
-                pressed && { backgroundColor: c.deep },
+                pressed && { backgroundColor: c.inset },
               ]}
             >
-              <View style={[styles.landingIcon, { backgroundColor: c.inset }]}>
-                <Icon size={18} color={c.primary} />
+              <Icon size={21} color={c.muted} strokeWidth={1.6} />
+              <View
+                style={[
+                  styles.landingBody,
+                  idx < rows.length - 1 && {
+                    borderBottomWidth: StyleSheet.hairlineWidth,
+                    borderBottomColor: c.line,
+                  },
+                ]}
+              >
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={[styles.landingTitle, { color: c.ink }]}>{title}</Text>
+                  <Text style={[styles.muted, { color: c.muted }]} numberOfLines={1}>
+                    {subtitle}
+                  </Text>
+                </View>
+                <ChevronRight size={17} color={c.muted} strokeWidth={1.6} />
               </View>
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.landingTitle, { color: c.ink }]}>
-                  {title}
-                </Text>
-                <Text
-                  style={[styles.muted, { color: c.muted }]}
-                  numberOfLines={1}
-                >
-                  {subtitle}
-                </Text>
-              </View>
-              <ChevronRight size={18} color={c.muted} />
             </Pressable>
           ))}
         </View>
@@ -301,51 +338,65 @@ export default function MobileSettingsView({
     >
       <View style={styles.subHeader}>
         <Pressable
+          accessibilityRole="button"
+          hitSlop={6}
           onPress={() => setPage("landing")}
-          style={[styles.backPill, { backgroundColor: c.paper, borderColor: c.line }]}
+          style={[styles.backPill, c.raised]}
         >
-          <ArrowLeft size={16} color={c.ink} />
-          <Text style={[styles.backText, { color: c.ink }]}>Settings</Text>
+          <ArrowLeft size={17} color={c.muted} />
+          <Text style={[styles.backText, { color: c.muted }]}>Settings</Text>
         </Pressable>
       </View>
-      <Text style={[styles.subHeading, { color: c.ink }]}>
-        {page === "server" && "Personal Server & Sync"}
+      <Text style={[styles.subHeading, c.clearing, { color: c.ink }]}>
+        {page === "server" && "Server & Sync"}
         {page === "prism" && "Prism & Projects"}
         {page === "tunnel" && "Tunnel & Linked Desktops"}
         {page === "appearance" && "Appearance"}
-        {page === "data" && "Data & Migration"}
+        {page === "data" && "Backup & Older Data"}
       </Text>
 
       {page === "server" && (
-        <View style={[styles.card, { backgroundColor: c.paper, borderColor: c.line }]}>
+        <View
+          style={[
+            styles.card,
+            {
+              backgroundColor: c.paper,
+              borderColor: c.hairline,
+              boxShadow: c.shadowLift,
+            },
+          ]}
+        >
           <View style={styles.cardHeader}>
-            <Server size={16} color={c.primary} />
-            <Text style={[styles.cardTitle, { color: c.ink }]}>Quanta Server</Text>
-            <View style={[styles.badge, { backgroundColor: c.inset }]}>
-              <Text style={[styles.badgeText, { color: c.primary }]}>{syncStatus}</Text>
-            </View>
+            <Text style={[styles.cardTitle, { color: c.ink }]}>
+              {auth ? auth.label : "Quanta server"}
+            </Text>
+            {auth && <Text style={[styles.muted, { color: c.muted }]}>{syncStatus}</Text>}
           </View>
 
           {auth ? (
             <View style={styles.stack}>
-              <Text style={[styles.bold, { color: c.ink }]}>{auth.label}</Text>
               <Text style={[styles.muted, { color: c.muted }]}>{auth.endpoint}</Text>
               {Boolean(syncDetail) && (
-                <Text style={[styles.muted, { color: c.error }]}>
-                  {syncDetail}
-                </Text>
+                <Text style={[styles.muted, { color: c.error }]}>{syncDetail}</Text>
               )}
+              <Text style={[styles.muted, { color: c.muted }]}>
+                Capture API &amp; remote &gt;Device relay are active on this server.
+                {remoteDevices.length > 0
+                  ? ` ${remoteDevices.length} remote device(s) online.`
+                  : ""}
+              </Text>
               <View style={styles.rowGap}>
                 <Pressable
                   onPress={() => void onSyncNow()}
-                  style={[styles.btnSecondary, { backgroundColor: c.deep, borderColor: c.line }]}
+                  style={[styles.btnSecondary, { borderColor: c.line }]}
                 >
                   <RefreshCw size={14} color={c.ink} />
                   <Text style={[styles.btnText, { color: c.ink }]}>Sync now</Text>
                 </Pressable>
                 <Pressable
-                  onPress={() => void onDisconnect()}
-                  style={[styles.btnDanger, { backgroundColor: c.deep }]}
+                  accessibilityRole="button"
+                  onPress={confirmDisconnect}
+                  style={styles.btnDanger}
                 >
                   <Text style={[styles.btnText, { color: c.error }]}>Disconnect</Text>
                 </Pressable>
@@ -354,58 +405,67 @@ export default function MobileSettingsView({
           ) : (
             <View style={styles.stack}>
               <Text style={[styles.muted, { color: c.muted }]}>
-                Connect to your self-hosted Quanta server behind Guardian.
+                Connect to your own Quanta server to keep this phone and your other
+                devices in sync, enable remote &gt;Device relay, and drain Capture API items.
               </Text>
               {Boolean(connectError) && (
-                <Text style={[styles.muted, { color: c.error }]}>
-                  {connectError}
-                </Text>
+                <Text style={[styles.muted, { color: c.error }]}>{connectError}</Text>
               )}
               <TextInput
                 autoCapitalize="none"
                 autoCorrect={false}
                 value={serverUrl}
                 onChangeText={setServerUrl}
+                accessibilityLabel="Server address"
+                keyboardType="url"
                 placeholder="https://quanta-serve.tailac18c5.ts.net"
                 placeholderTextColor={c.muted}
-                style={[styles.input, { backgroundColor: c.deep, borderColor: c.line, color: c.ink }]}
+                style={[styles.input, { backgroundColor: c.inset, color: c.ink }]}
               />
-              <View style={[styles.seg, { backgroundColor: c.deep }]}>
-                {(["token", "password"] as const).map((m) => (
-                  <Pressable
-                    key={m}
-                    onPress={() => setAuthMode(m)}
-                    style={[styles.segBtn, authMode === m && { backgroundColor: c.paper }]}
-                  >
-                    <Text style={[styles.segText, { color: authMode === m ? c.primary : c.muted }]}>
-                      {m === "password" ? "Password" : "Bearer Token"}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
+              <Segmented
+                label="Sign in with"
+                value={authMode}
+                onChange={(next) => {
+                  setAuthMode(next);
+                  setCredential("");
+                  setConnectError(null);
+                }}
+                options={[
+                  { id: "token", name: "Access token" },
+                  { id: "password", name: "Password" },
+                ]}
+              />
               <TextInput
                 secureTextEntry
                 autoCapitalize="none"
                 autoCorrect={false}
                 value={credential}
                 onChangeText={setCredential}
-                placeholder={authMode === "password" ? "Server owner password" : "Bearer token"}
+                accessibilityLabel={
+                  authMode === "password" ? "Server password" : "Access token"
+                }
+                returnKeyType="go"
+                onSubmitEditing={() => void connectServer()}
+                placeholder={authMode === "password" ? "Server password" : "Access token"}
                 placeholderTextColor={c.muted}
-                style={[styles.input, { backgroundColor: c.deep, borderColor: c.line, color: c.ink }]}
+                style={[styles.input, { backgroundColor: c.inset, color: c.ink }]}
               />
               <Pressable
-                disabled={connecting || !serverUrl.trim() || !credential.trim()}
+                accessibilityRole="button"
+                accessibilityState={{ disabled: !canConnect }}
+                disabled={!canConnect}
                 onPress={() => void connectServer()}
                 style={[
                   styles.btnPrimary,
-                  {
-                    backgroundColor: c.primary,
-                    opacity: connecting || !serverUrl.trim() || !credential.trim() ? 0.5 : 1,
-                  },
+                  canConnect
+                    ? { backgroundColor: c.primary, borderColor: c.primary }
+                    : { borderColor: c.line },
                 ]}
               >
-                <Text style={[styles.btnText, { color: c.onPrimary }]}>
-                  {connecting ? "Connecting…" : "Connect Server"}
+                <Text
+                  style={[styles.btnText, { color: canConnect ? c.onPrimary : c.muted }]}
+                >
+                  {connecting ? "Connecting…" : "Connect"}
                 </Text>
               </Pressable>
             </View>
@@ -414,57 +474,62 @@ export default function MobileSettingsView({
       )}
 
       {page === "prism" && (
-        <View style={[styles.card, { backgroundColor: c.paper, borderColor: c.line }]}>
+        <View
+          style={[
+            styles.card,
+            {
+              backgroundColor: c.paper,
+              borderColor: c.hairline,
+              boxShadow: c.shadowLift,
+            },
+          ]}
+        >
           <View style={styles.rowBetween}>
             <View style={{ flex: 1, paddingRight: 10 }}>
-              <Text style={[styles.label, { color: c.ink }]}>
-                Project drawer side (this phone)
-              </Text>
+              <Text style={[styles.label, { color: c.ink }]}>Project drawer</Text>
               <Text style={[styles.muted, { color: c.muted }]}>
-                Stored per device; independent from macOS.
+                Which side it opens from on this phone.
               </Text>
             </View>
-            <View style={[styles.seg, { backgroundColor: c.deep, width: 136 }]}>
-              {(["left", "right"] as const).map((side) => (
-                <Pressable
-                  key={side}
-                  onPress={() => onUpdateSettings({ ...settings, drawerSide: side })}
-                  style={[styles.segBtn, settings.drawerSide === side && { backgroundColor: c.paper }]}
-                >
-                  <Text
-                    style={[
-                      styles.segText,
-                      { color: settings.drawerSide === side ? c.primary : c.muted },
-                    ]}
-                  >
-                    {side === "left" ? "Left" : "Right"}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
+            <Segmented
+              label="Project drawer side"
+              style={{ width: 150 }}
+              value={settings.drawerSide}
+              onChange={(drawerSide) => onUpdateSettings({ ...settings, drawerSide })}
+              options={[
+                { id: "left", name: "Left" },
+                { id: "right", name: "Right" },
+              ]}
+            />
           </View>
 
           <View style={styles.stack}>
-            <Text style={[styles.label, { color: c.ink }]}>Default project section</Text>
+            <Text style={[styles.label, { color: c.ink }]}>Section for new projects</Text>
             <TextInput
-              value={settings.defaultSectionName}
-              onChangeText={(val) =>
-                onUpdateSettings({ ...settings, defaultSectionName: val })
-              }
+              accessibilityLabel="Section for new projects"
+              value={sectionInput}
+              onChangeText={setSectionInput}
+              onEndEditing={saveSectionName}
+              returnKeyType="done"
               placeholder="Ideas"
               placeholderTextColor={c.muted}
-              style={[styles.input, { backgroundColor: c.deep, borderColor: c.line, color: c.ink }]}
+              style={[styles.input, { backgroundColor: c.inset, color: c.ink }]}
             />
           </View>
 
           <View style={styles.rowBetween}>
             <View style={{ flex: 1, paddingRight: 12 }}>
-              <Text style={[styles.label, { color: c.ink }]}>Include subproject quanta</Text>
+              <Text style={[styles.label, { color: c.ink }]}>
+                Include subproject quanta
+              </Text>
               <Text style={[styles.muted, { color: c.muted }]}>
-                Show subproject items when viewing a parent project.
+                Show quanta from subprojects when you open their parent.
               </Text>
             </View>
             <Switch
+              trackColor={{ false: c.inset, true: c.primary }}
+              accessibilityLabel="Include subproject quanta"
+              thumbColor={settings.includeSubprojectQuanta ? c.paper : c.muted}
               value={settings.includeSubprojectQuanta}
               onValueChange={(v) =>
                 onUpdateSettings({ ...settings, includeSubprojectQuanta: v })
@@ -475,110 +540,142 @@ export default function MobileSettingsView({
       )}
 
       {page === "tunnel" && (
-        <View style={[styles.card, { backgroundColor: c.paper, borderColor: c.line }]}>
+        <View
+          style={[
+            styles.card,
+            {
+              backgroundColor: c.paper,
+              borderColor: c.hairline,
+              boxShadow: c.shadowLift,
+            },
+          ]}
+        >
           <View style={styles.rowGap}>
             <TextInput
               value={nameInput}
               onChangeText={setNameInput}
+              accessibilityLabel="Phone name"
               placeholder="Phone name"
               placeholderTextColor={c.muted}
-              style={[
-                styles.input,
-                { flex: 1, backgroundColor: c.deep, borderColor: c.line, color: c.ink },
-              ]}
+              style={[styles.input, { flex: 1, backgroundColor: c.inset, color: c.ink }]}
             />
             <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ disabled: !canSaveName }}
+              disabled={!canSaveName}
               onPress={() => onRenameDevice(nameInput)}
-              style={[styles.btnSecondary, { backgroundColor: c.deep, borderColor: c.line }]}
+              style={[styles.btnSecondary, { borderColor: c.line }]}
             >
-              <Text style={[styles.btnText, { color: c.ink }]}>Save</Text>
+              <Text style={[styles.btnText, { color: canSaveName ? c.ink : c.muted }]}>
+                Save
+              </Text>
             </Pressable>
           </View>
 
           {links.map((link) => {
-            const paths = approvedPathsByServer[link.serverId] ?? link.approvedPaths ?? [];
+            const paths =
+              approvedPathsByServer[link.serverId] ?? link.approvedPaths ?? [];
             return (
-              <View
-                key={link.serverId}
-                style={[styles.deviceRow, { backgroundColor: c.deep }]}
-              >
+              <View key={link.serverId} style={styles.deviceRow}>
                 <View style={{ flex: 1 }}>
-                  <Text style={[styles.bold, { color: c.ink }]}>
-                    {link.desktopName} · {statuses[link.serverId] ?? "offline"}
+                  <Text style={[styles.bold, { color: c.ink }]}>{link.desktopName}</Text>
+                  <Text style={[styles.muted, { color: c.muted }]}>
+                    {statuses[link.serverId] === "connected"
+                      ? "Connected"
+                      : auth
+                        ? "Offline · Remote relay available"
+                        : "Not connected"}
+                    {paths.length > 0
+                      ? ` · Saves to ${paths.map((p) => `/${p}`).join(", ")}`
+                      : ""}
                   </Text>
-                  {paths.length > 0 && (
-                    <Text style={[styles.muted, { color: c.primary }]}>
-                      Approved paths: {paths.map((p) => `/${p}`).join(", ")}
-                    </Text>
-                  )}
                 </View>
-                <Pressable hitSlop={8} onPress={() => onUnlinkDesktop(link.serverId)}>
-                  <Trash2 size={16} color={c.error} />
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Unlink ${link.desktopName}`}
+                  hitSlop={12}
+                  onPress={() => confirmUnlink(link)}
+                >
+                  <Trash2 size={17} color={c.muted} />
                 </Pressable>
               </View>
             );
           })}
 
+          {remoteDevices.length > 0 && (
+            <View style={styles.stack}>
+              <Text style={[styles.label, { color: c.ink }]}>
+                Remote &gt;Device relay
+              </Text>
+              <Text style={[styles.muted, { color: c.muted }]}>
+                Reachable via your server when off LAN:{" "}
+                {remoteDevices.map((d) => d.deviceName).join(", ")}
+              </Text>
+            </View>
+          )}
+
           <Pressable
             onPress={() => void openQrScanner()}
-            style={[styles.btnPrimary, { backgroundColor: c.primary }]}
+            style={[
+              styles.btnPrimary,
+              { backgroundColor: c.primary, borderColor: c.primary },
+            ]}
           >
             <QrCode size={16} color={c.onPrimary} />
             <Text style={[styles.btnText, { color: c.onPrimary }]}>Pair a desktop</Text>
           </Pressable>
 
           <View style={styles.stack}>
-            <Text style={[styles.label, { color: c.ink }]}>Send rail layout</Text>
-            <View style={[styles.seg, { backgroundColor: c.deep }]}>
-              {(["right", "left", "under"] as const).map((layout) => (
-                <Pressable
-                  key={layout}
-                  onPress={() => onUpdateSendLayout(layout)}
-                  style={[styles.segBtn, sendLayout === layout && { backgroundColor: c.paper }]}
-                >
-                  <Text
-                    style={[
-                      styles.segText,
-                      { color: sendLayout === layout ? c.primary : c.muted },
-                    ]}
-                  >
-                    {layout[0].toUpperCase() + layout.slice(1)}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
+            <Text style={[styles.label, { color: c.ink }]}>Send control</Text>
+            <Segmented
+              label="Send control position"
+              value={sendLayout}
+              onChange={onUpdateSendLayout}
+              options={[
+                { id: "right", name: "Right" },
+                { id: "left", name: "Left" },
+                { id: "under", name: "Under" },
+              ]}
+            />
           </View>
 
           {sendLayout === "under" && (
             <View style={styles.rowBetween}>
-              <Text style={[styles.label, { color: c.ink }]}>Under control</Text>
-              <View style={[styles.seg, { backgroundColor: c.deep, width: 160 }]}>
-                {(["slider", "button"] as const).map((ctrl) => (
-                  <Pressable
-                    key={ctrl}
-                    onPress={() => onUpdateUnderControl(ctrl)}
-                    style={[styles.segBtn, underControl === ctrl && { backgroundColor: c.paper }]}
-                  >
-                    <Text
-                      style={[
-                        styles.segText,
-                        { color: underControl === ctrl ? c.primary : c.muted },
-                      ]}
-                    >
-                      {ctrl[0].toUpperCase() + ctrl.slice(1)}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
+              <Text style={[styles.label, { color: c.ink }]}>Send with</Text>
+              <Segmented
+                label="Send with"
+                style={{ width: 170 }}
+                value={underControl}
+                onChange={onUpdateUnderControl}
+                options={[
+                  { id: "slider", name: "Slider" },
+                  { id: "button", name: "Button" },
+                ]}
+              />
             </View>
           )}
 
-          {(["text", "image", "file"] as const).map((kind) => (
+          <View>
+            <Text style={[styles.label, { color: c.ink }]}>
+              Send shares straight away
+            </Text>
+            <Text style={[styles.muted, { color: c.muted }]}>
+              Things you share to Quanta from other apps go out without a review first.
+            </Text>
+          </View>
+          {(
+            [
+              ["text", "Text"],
+              ["image", "Images"],
+              ["file", "Files"],
+            ] as const
+          ).map(([kind, name]) => (
             <View key={kind} style={styles.rowBetween}>
-              <Text style={[styles.label, { color: c.ink }]}>
-                Share {kind} straight away
-              </Text>
+              <Text style={[styles.label, { color: c.ink }]}>{name}</Text>
               <Switch
+                trackColor={{ false: c.inset, true: c.primary }}
+                accessibilityLabel={`Send shared ${name.toLowerCase()} straight away`}
+                thumbColor={shareSettings[kind] ? c.paper : c.muted}
                 value={shareSettings[kind]}
                 onValueChange={(val) =>
                   onUpdateShareSettings({ ...shareSettings, [kind]: val })
@@ -590,62 +687,38 @@ export default function MobileSettingsView({
       )}
 
       {page === "appearance" && (
-        <View style={[styles.card, { backgroundColor: c.paper, borderColor: c.line }]}>
+        <View
+          style={[
+            styles.card,
+            {
+              backgroundColor: c.paper,
+              borderColor: c.hairline,
+              boxShadow: c.shadowLift,
+            },
+          ]}
+        >
           <Text style={[styles.label, { color: c.ink }]}>Theme</Text>
-          <View style={[styles.seg, { backgroundColor: c.deep }]}>
-            {themes.map((t) => (
-              <Pressable
-                key={t.id}
-                onPress={() => {
-                  const next = { ...themePrefs, themeId: t.id };
-                  onUpdateTheme(next);
-                  aurora.select(themeSelection(next));
-                }}
-                style={[styles.segBtn, themePrefs.themeId === t.id && { backgroundColor: c.paper }]}
-              >
-                <Text
-                  style={[
-                    styles.segText,
-                    { color: themePrefs.themeId === t.id ? c.primary : c.muted },
-                  ]}
-                >
-                  {t.name}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
+          <Segmented
+            label="Theme"
+            value={themePrefs.themeId}
+            onChange={(themeId) => updateTheme({ ...themePrefs, themeId })}
+            options={themes}
+          />
           <Text style={[styles.label, { color: c.ink }]}>Mode</Text>
-          <View style={[styles.seg, { backgroundColor: c.deep }]}>
-            {(["light", "dark", "system"] as const).map((appearance) => (
-              <Pressable
-                key={appearance}
-                onPress={() => {
-                  const next = { ...themePrefs, appearance };
-                  onUpdateTheme(next);
-                  aurora.select(themeSelection(next));
-                }}
-                style={[
-                  styles.segBtn,
-                  themePrefs.appearance === appearance && { backgroundColor: c.paper },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.segText,
-                    { color: themePrefs.appearance === appearance ? c.primary : c.muted },
-                  ]}
-                >
-                  {appearance[0].toUpperCase() + appearance.slice(1)}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
+          <Segmented
+            label="Mode"
+            value={themePrefs.appearance}
+            onChange={(appearance) => updateTheme({ ...themePrefs, appearance })}
+            options={[
+              { id: "light", name: "Light" },
+              { id: "dark", name: "Dark" },
+              { id: "system", name: "System" },
+            ]}
+          />
 
-          <Text style={[styles.label, { color: c.ink, marginTop: 8 }]}>
-            App icon
-          </Text>
+          <Text style={[styles.label, { color: c.ink, marginTop: 8 }]}>App icon</Text>
           <Text style={[styles.muted, { color: c.muted }]}>
-            Updates your launcher icon and in-app logo
+            Changes the icon on your home screen and the logo in the app.
           </Text>
           <View style={styles.iconGrid}>
             {MOBILE_APP_ICON_OPTIONS.map((opt) => {
@@ -653,29 +726,28 @@ export default function MobileSettingsView({
               return (
                 <Pressable
                   key={opt.id}
+                  accessibilityRole="radio"
+                  accessibilityState={{ checked: selected }}
+                  accessibilityLabel={`${opt.label} icon`}
                   onPress={async () => {
                     onUpdateSettings({ ...settings, appIcon: opt.id });
                     try {
                       await setNativeAppIcon(opt.id);
+                      onNotify(`App icon set to ${opt.label}.`);
                     } catch {
-                      /* Fallback: in-app icon still updates immediately */
+                      onNotify(
+                        "The logo changed here, but the home screen icon could not.",
+                      );
                     }
-                    onNotify(`App icon set to ${opt.label}.`);
                   }}
                   style={[
                     styles.iconCard,
-                    {
-                      backgroundColor: c.deep,
-                      borderColor: selected ? c.primary : c.line,
-                    },
+                    { borderColor: selected ? c.primary : "transparent" },
                   ]}
                 >
                   <Image source={opt.source} style={styles.iconPreview} />
                   <Text
-                    style={[
-                      styles.iconLabel,
-                      { color: selected ? c.primary : c.muted },
-                    ]}
+                    style={[styles.iconLabel, { color: selected ? c.ink : c.muted }]}
                     numberOfLines={1}
                   >
                     {opt.label}
@@ -689,69 +761,103 @@ export default function MobileSettingsView({
 
       {page === "data" && (
         <>
-          <View style={[styles.card, { backgroundColor: c.paper, borderColor: c.line }]}>
-            <Text style={[styles.cardTitle, { color: c.ink }]}>
-              Full App Backup &amp; Restore
-            </Text>
-            <Text style={[styles.muted, { color: c.muted }]}>
-              Exports every project, sidebar section, section, quantum, route, lock hash,
-              binary attachment, theme, icon, and preference. Importing restores the entire app state.
-            </Text>
-            {onExportBackup && (
-              <View style={styles.rowGap}>
+          {(onExportBackup || onImportBackup) && (
+            <View
+              style={[
+                styles.card,
+                {
+                  backgroundColor: c.paper,
+                  borderColor: c.hairline,
+                  boxShadow: c.shadowLift,
+                },
+              ]}
+            >
+              <Text style={[styles.cardTitle, { color: c.ink }]}>
+                Full backup &amp; restore
+              </Text>
+              <Text style={[styles.muted, { color: c.muted }]}>
+                Exports every project, sidebar section, section, quanta, route, lock hash,
+                binary attachment, theme, icon, and preference. Importing restores the entire app state.
+              </Text>
+              {onExportBackup && (
+                <View style={styles.rowGap}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => void onExportBackup(false)}
+                    style={[
+                      styles.btnPrimary,
+                      { flex: 1, backgroundColor: c.primary, borderColor: c.primary },
+                    ]}
+                  >
+                    <Text style={[styles.btnText, { color: c.onPrimary }]}>
+                      Export backup
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => void onExportBackup(true)}
+                    style={[styles.btnSecondary, { borderColor: c.line }]}
+                  >
+                    <Text style={[styles.btnText, { color: c.ink }]}>ZIP</Text>
+                  </Pressable>
+                </View>
+              )}
+              {onImportBackup && (
                 <Pressable
-                  onPress={() => void onExportBackup(false)}
-                  style={[styles.btnPrimary, { flex: 1, backgroundColor: c.primary }]}
+                  accessibilityRole="button"
+                  onPress={() => void onImportBackup()}
+                  style={[styles.btnSecondary, { borderColor: c.line }]}
                 >
-                  <Text style={[styles.btnText, { color: c.onPrimary }]}>
-                    Export Backup
+                  <Text style={[styles.btnText, { color: c.ink }]}>
+                    Import / restore backup
                   </Text>
                 </Pressable>
-                <Pressable
-                  onPress={() => void onExportBackup(true)}
-                  style={[styles.btnSecondary, { backgroundColor: c.deep, borderColor: c.line }]}
-                >
-                  <Text style={[styles.btnText, { color: c.ink }]}>ZIP</Text>
-                </Pressable>
-              </View>
-            )}
-            {onImportBackup && (
-              <Pressable
-                onPress={() => void onImportBackup()}
-                style={[styles.btnSecondary, { backgroundColor: c.deep, borderColor: c.line }]}
-              >
-                <Text style={[styles.btnText, { color: c.ink }]}>
-                  Import / Restore Backup
-                </Text>
-              </Pressable>
-            )}
-          </View>
+              )}
+            </View>
+          )}
 
-          <View style={[styles.card, { backgroundColor: c.paper, borderColor: c.line }]}>
+          <View
+            style={[
+              styles.card,
+              {
+                backgroundColor: c.paper,
+                borderColor: c.hairline,
+                boxShadow: c.shadowLift,
+              },
+            ]}
+          >
             <Text style={[styles.cardTitle, { color: c.ink }]}>
-              Legacy Singularity &amp; Local Migration
+              Quanta from the older app
             </Text>
             <Text style={[styles.muted, { color: c.muted }]}>
-              {migrationSummary
-                ? `Imported ${migrationSummary.projectsImported} project(s), ${migrationSummary.quantaImported} quanta, skipped ${migrationSummary.skippedExisting} existing (scanned ${migrationSummary.databasesScanned} DBs).`
-                : "Scans old tunnel-singularity SQLite files and local pre-login DBs read-only."}
+              {migrationSummary?.quantaImported || migrationSummary?.projectsImported
+                ? `Brought over ${migrationSummary.quantaImported} quanta and ${migrationSummary.projectsImported} projects. ${migrationSummary.skippedExisting} were already here.`
+                : "Looks for quanta saved by the older app, or before you connected to a server, and copies them in. The originals aren’t changed."}
             </Text>
-            {migrationSummary?.foundFiles && migrationSummary.foundFiles.length > 0 && (
-              <Text style={[styles.muted, { color: c.muted, fontSize: 11.5 }]}>
-                Found DB files: {migrationSummary.foundFiles.join(", ")}
-              </Text>
-            )}
             {migrationSummary?.errors && migrationSummary.errors.length > 0 && (
               <Text style={[styles.muted, { color: c.error, fontSize: 11.5 }]}>
-                Notes: {migrationSummary.errors.join(" | ")}
+                Some data could not be read: {migrationSummary.errors.join("; ")}
               </Text>
             )}
             <Pressable
-              onPress={() => void onRunMigration()}
-              style={[styles.btnSecondary, { backgroundColor: c.deep, borderColor: c.line }]}
+              accessibilityRole="button"
+              disabled={migrating}
+              onPress={async () => {
+                setMigrating(true);
+                try {
+                  await onRunMigration();
+                } catch (e) {
+                  onNotify(
+                    e instanceof Error ? e.message : "Could not read the older data.",
+                  );
+                } finally {
+                  setMigrating(false);
+                }
+              }}
+              style={[styles.btnSecondary, { borderColor: c.line }]}
             >
               <Text style={[styles.btnText, { color: c.ink }]}>
-                Re-scan &amp; import legacy Singularity data
+                {migrating ? "Looking…" : "Look again"}
               </Text>
             </Pressable>
           </View>
@@ -769,18 +875,19 @@ export default function MobileSettingsView({
             style={{ flex: 1 }}
             barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
             onBarcodeScanned={({ data }) => {
-              if (scannedOnce) return;
+              if (scannedRef.current) return;
               try {
                 parsePairing(data);
               } catch {
                 return;
               }
-              setScannedOnce(true);
+              scannedRef.current = true;
               setScanning(false);
               void onPairScanned(data);
             }}
           />
           <Pressable
+            accessibilityRole="button"
             onPress={() => setScanning(false)}
             style={styles.scannerClose}
           >
@@ -796,41 +903,44 @@ export default function MobileSettingsView({
 
 const styles = StyleSheet.create({
   scroll: { flex: 1 },
-  content: { padding: 16, gap: 14, paddingBottom: 36 },
-  heading: { fontSize: 24, fontFamily: "DMSans_700Bold" },
+  content: { paddingHorizontal: 18, paddingTop: 18, paddingBottom: 44, gap: 16 },
+  heading: { ...type.page, alignSelf: "flex-start", paddingHorizontal: 4 },
   subHeader: { flexDirection: "row", alignItems: "center" },
   backPill: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 10,
-    borderWidth: 1,
+    paddingLeft: 11,
+    paddingRight: 15,
+    minHeight: 40,
+    borderRadius: 20,
   },
   backText: { fontSize: 13.5, fontFamily: "DMSans_600SemiBold" },
-  subHeading: { fontSize: 21, fontFamily: "DMSans_700Bold" },
-  listCard: { borderRadius: 18, borderWidth: 1, overflow: "hidden" },
+  subHeading: {
+    ...type.title,
+    alignSelf: "flex-start",
+    paddingHorizontal: 4,
+    marginTop: -2,
+  },
+  listCard: { borderRadius: 24, borderWidth: 1, overflow: "hidden" },
   landingRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 15,
+    gap: 16,
+    paddingLeft: 20,
   },
-  landingIcon: {
-    width: 38,
-    height: 38,
-    borderRadius: 11,
+  landingBody: {
+    flex: 1,
+    flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
+    gap: 12,
+    paddingRight: 16,
+    paddingVertical: 17,
   },
-  landingTitle: { fontSize: 15, fontFamily: "DMSans_600SemiBold" },
-  card: { borderRadius: 18, borderWidth: 1, padding: 16, gap: 12 },
+  landingTitle: { fontSize: 16.5, fontFamily: "DMSans_500Medium" },
+  card: { borderRadius: 24, borderWidth: 1, padding: 20, gap: 18 },
   cardHeader: { flexDirection: "row", alignItems: "center", gap: 8 },
-  cardTitle: { fontSize: 16, fontFamily: "DMSans_700Bold", flex: 1 },
-  badge: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 999 },
-  badgeText: { fontSize: 12, fontFamily: "DMSans_600SemiBold" },
+  cardTitle: { fontSize: 16.5, fontFamily: "DMSans_600SemiBold", flex: 1 },
   stack: { gap: 10 },
   rowGap: { flexDirection: "row", gap: 10, alignItems: "center" },
   rowBetween: {
@@ -841,18 +951,14 @@ const styles = StyleSheet.create({
   },
   label: { fontSize: 14.5, fontFamily: "DMSans_500Medium" },
   bold: { fontSize: 14.5, fontFamily: "DMSans_600SemiBold" },
-  muted: { fontSize: 13, fontFamily: "DMSans_400Regular", lineHeight: 18 },
+  muted: { fontSize: 13.5, fontFamily: "DMSans_400Regular", lineHeight: 19 },
   input: {
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 14.5,
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    fontSize: 15,
     fontFamily: "DMSans_400Regular",
   },
-  seg: { flexDirection: "row", padding: 3, borderRadius: 11 },
-  segBtn: { flex: 1, paddingVertical: 7, borderRadius: 8, alignItems: "center" },
-  segText: { fontSize: 13, fontFamily: "DMSans_600SemiBold" },
   iconGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -882,33 +988,33 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     gap: 8,
-    paddingVertical: 11,
+    paddingVertical: 13,
     paddingHorizontal: 16,
-    borderRadius: 12,
+    borderRadius: 999,
+    borderWidth: 1,
   },
   btnSecondary: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 6,
-    paddingVertical: 10,
+    paddingVertical: 13,
     paddingHorizontal: 14,
-    borderRadius: 12,
+    borderRadius: 999,
     borderWidth: 1,
   },
   btnDanger: {
     alignItems: "center",
     justifyContent: "center",
-    paddingVertical: 10,
+    paddingVertical: 13,
     paddingHorizontal: 14,
-    borderRadius: 12,
+    borderRadius: 14,
   },
   btnText: { fontSize: 14, fontFamily: "DMSans_600SemiBold" },
   deviceRow: {
     flexDirection: "row",
     alignItems: "center",
-    padding: 11,
-    borderRadius: 12,
+    minHeight: 48,
     gap: 10,
   },
   scannerClose: {

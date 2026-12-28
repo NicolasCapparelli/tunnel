@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import {
   ArrowLeft,
@@ -6,6 +6,7 @@ import {
   Database,
   Download,
   FolderOpen,
+  Globe,
   Link2,
   Palette,
   Plus,
@@ -27,9 +28,11 @@ import {
   type QuantaAuthRecord,
   type QuantaSettings,
 } from "@quanta/shared/quanta";
+import type { RelayDeviceInfo } from "@quanta/shared/relay";
 import type { Pairing } from "@quanta/shared";
 import { APP_ICON_OPTIONS } from "./app-icons";
-import { bridge, type ApprovedPath, type Snapshot } from "./bridge";
+import { bridge, errorText, type ApprovedPath, type Snapshot } from "./bridge";
+import { Dialog } from "./Dialog";
 
 type SettingsPage =
   | "landing"
@@ -47,6 +50,10 @@ interface SettingsViewProps {
   themePrefs: ThemePreferences;
   projectsCount: number;
   quantaCount: number;
+  universalSections?: readonly string[];
+  relayEnabled?: boolean;
+  remoteDevices?: readonly RelayDeviceInfo[];
+  onToggleRelay?: (enabled: boolean) => void;
   onUpdateSettings: (next: QuantaSettings) => void;
   onUpdateTheme: (next: ThemePreferences) => void;
   onConnected: (auth: QuantaAuthRecord) => Promise<void>;
@@ -57,6 +64,8 @@ interface SettingsViewProps {
   onNotify: (msg: string) => void;
 }
 
+const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+
 export default function SettingsView({
   snapshot,
   auth,
@@ -65,6 +74,10 @@ export default function SettingsView({
   themePrefs,
   projectsCount,
   quantaCount,
+  universalSections = [],
+  relayEnabled = true,
+  remoteDevices = [],
+  onToggleRelay,
   onUpdateSettings,
   onUpdateTheme,
   onConnected,
@@ -86,6 +99,43 @@ export default function SettingsView({
   const [deviceName, setDeviceName] = useState(snapshot.deviceName);
   const [selectedAddr, setSelectedAddr] = useState(snapshot.addresses[0] ?? "");
   const [pairing, setPairing] = useState<Pairing | null>(null);
+
+  const [confirming, setConfirming] = useState<"disconnect" | "unlink" | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [sectionName, setSectionName] = useState(settings.defaultSectionName);
+
+  // An expired code can't be used any more, so don't leave it on screen.
+  useEffect(() => {
+    if (!pairing) return;
+    const timer = setTimeout(() => setPairing(null), Math.max(0, pairing.expires - Date.now()));
+    return () => clearTimeout(timer);
+  }, [pairing]);
+
+  /** Runs an action, saying why when it fails. */
+  const attempt = async (work: () => Promise<unknown>, fallback: string, done?: string) => {
+    try {
+      await work();
+      if (done) onNotify(done);
+      return true;
+    } catch (err) {
+      onNotify(errorText(err, fallback));
+      return false;
+    }
+  };
+  const syncNow = async () => {
+    setSyncing(true);
+    await attempt(onSyncNow, "Could not sync.");
+    setSyncing(false);
+  };
+  const setPreference = (
+    change: Partial<Record<"autoCopy" | "notifications" | "startup", boolean>>,
+  ) => {
+    const next = { ...snapshot, ...change };
+    void attempt(
+      () => bridge.preferences(next.autoCopy, next.notifications, next.startup),
+      "Could not save this preference.",
+    );
+  };
 
   const [newAlias, setNewAlias] = useState("");
   const [newFolder, setNewFolder] = useState("");
@@ -110,9 +160,7 @@ export default function SettingsView({
       setCredential("");
       onNotify(`Connected to ${record.endpoint}`);
     } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : "Could not connect to server.",
-      );
+      onNotify(errorText(err, "Could not connect to server."));
     } finally {
       setConnecting(false);
     }
@@ -121,32 +169,33 @@ export default function SettingsView({
   const addApprovedPath = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newAlias.trim() || !newFolder.trim()) return;
-    try {
-      const next: ApprovedPath[] = [
-        ...snapshot.approvedPaths,
-        { alias: newAlias.trim(), path: newFolder.trim() },
-      ];
-      await bridge.setApprovedPaths(next);
+    const alias = newAlias.trim().replace(/^\/+/, "");
+    if (snapshot.approvedPaths.some((p) => p.alias.toLowerCase() === alias.toLowerCase())) {
+      onNotify(`/${alias} is already in use.`);
+      return;
+    }
+    const next: ApprovedPath[] = [
+      ...snapshot.approvedPaths,
+      { alias, path: newFolder.trim() },
+    ];
+    if (
+      await attempt(
+        () => bridge.setApprovedPaths(next),
+        "Could not save approved path.",
+        `Approved path >${snapshot.deviceName}/${alias} saved.`,
+      )
+    ) {
       setNewAlias("");
       setNewFolder("");
-      onNotify(`Approved path >${snapshot.deviceName}/${newAlias.trim()} saved.`);
-    } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : "Could not save approved path.",
-      );
     }
   };
 
-  const removeApprovedPath = async (alias: string) => {
-    try {
-      await bridge.setApprovedPaths(
-        snapshot.approvedPaths.filter((p) => p.alias !== alias),
-      );
-      onNotify(`Removed approved path /${alias}.`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "Could not remove path.");
-    }
-  };
+  const removeApprovedPath = (alias: string) =>
+    attempt(
+      () => bridge.setApprovedPaths(snapshot.approvedPaths.filter((p) => p.alias !== alias)),
+      "Could not remove path.",
+      `Removed approved path /${alias}.`,
+    );
 
   const currentThemeName =
     themes.find((t) => t.id === themePrefs.themeId)?.name ?? "Mineral";
@@ -176,8 +225,8 @@ export default function SettingsView({
         id: "tunnel",
         title: "Tunnel & Linked Devices",
         subtitle: snapshot.peerName
-          ? `${snapshot.peerName} (${snapshot.connected ? "connected" : "offline"}) · ${snapshot.approvedPaths.length} approved path(s)`
-          : `Unpaired · ${snapshot.approvedPaths.length} approved path(s)`,
+          ? `${snapshot.peerName} (${snapshot.connected ? "connected" : "offline"}) · ${plural(snapshot.approvedPaths.length, "approved path")}`
+          : `Unpaired · ${plural(snapshot.approvedPaths.length, "approved path")}`,
         Icon: Link2,
       },
       {
@@ -189,7 +238,7 @@ export default function SettingsView({
       {
         id: "data",
         title: "Data & Storage",
-        subtitle: `${projectsCount} project(s) · ${quantaCount} quanta synced locally`,
+        subtitle: `${plural(projectsCount, "project")} · ${quantaCount} quanta on this computer`,
         Icon: Database,
       },
     ];
@@ -260,14 +309,15 @@ export default function SettingsView({
                   <button
                     type="button"
                     className="btn-secondary"
-                    onClick={() => void onSyncNow()}
+                    disabled={syncing}
+                    onClick={() => void syncNow()}
                   >
                     <RefreshCw size={14} /> Sync now
                   </button>
                   <button
                     type="button"
                     className="btn-danger"
-                    onClick={() => void onDisconnect()}
+                    onClick={() => setConfirming("disconnect")}
                   >
                     Disconnect
                   </button>
@@ -328,70 +378,125 @@ export default function SettingsView({
         )}
 
         {page === "prism" && (
-          <section className="settings-card">
-            <div className="settings-row">
-              <div>
-                <strong>Project drawer side (this device)</strong>
-                <p className="settings-hint">
-                  Stored per device so macOS and Android can dock to opposite sides.
-                </p>
+          <>
+            <section className="settings-card">
+              <div className="settings-row">
+                <div>
+                  <strong>Project drawer side (this device)</strong>
+                  <p className="settings-hint">
+                    Stored per device so macOS and Android can dock to opposite sides.
+                  </p>
+                </div>
+                <div className="segmented-control small">
+                  {(["left", "right"] as const).map((side) => (
+                    <button
+                      key={side}
+                      type="button"
+                      className={settings.drawerSide === side ? "active" : ""}
+                      onClick={() => onUpdateSettings({ ...settings, drawerSide: side })}
+                    >
+                      {side === "left" ? "Left" : "Right"}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <div className="segmented-control small">
-                {(["left", "right"] as const).map((side) => (
-                  <button
-                    key={side}
-                    type="button"
-                    className={settings.drawerSide === side ? "active" : ""}
-                    onClick={() => onUpdateSettings({ ...settings, drawerSide: side })}
-                  >
-                    {side === "left" ? "Left" : "Right"}
-                  </button>
-                ))}
-              </div>
-            </div>
 
-            <div className="settings-row">
-              <div>
-                <strong>Default project section</strong>
-                <p className="settings-hint">
-                  Section used when routing with @Project without a #Section.
-                </p>
+              <div className="settings-row">
+                <div>
+                  <strong>Default project section</strong>
+                  <p className="settings-hint">
+                    Section used when routing with @Project without a /Section.
+                  </p>
+                </div>
+                <input
+                  className="quanta-input compact"
+                  aria-label="Default project section"
+                  value={sectionName}
+                  onChange={(e) => setSectionName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") e.currentTarget.blur();
+                  }}
+                  onBlur={() => {
+                    const name =
+                      sectionName.trim().replace(/^\/+/, "") || settings.defaultSectionName;
+                    setSectionName(name);
+                    if (name !== settings.defaultSectionName) {
+                      onUpdateSettings({ ...settings, defaultSectionName: name });
+                    }
+                  }}
+                />
               </div>
-              <input
-                className="quanta-input compact"
-                value={settings.defaultSectionName}
-                onChange={(e) =>
-                  onUpdateSettings({
-                    ...settings,
-                    defaultSectionName: e.target.value,
-                  })
-                }
-              />
-            </div>
 
-            <label className="settings-toggle-row">
-              <div>
-                <strong>Include subproject quanta in parent views</strong>
-                <p className="settings-hint">
-                  Off by default: parent projects only show their own quanta.
-                </p>
+              <label className="settings-toggle-row">
+                <div>
+                  <strong>Include subproject quanta in parent views</strong>
+                  <p className="settings-hint">
+                    Off by default: parent projects only show their own quanta.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.includeSubprojectQuanta}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      ...settings,
+                      includeSubprojectQuanta: e.target.checked,
+                    })
+                  }
+                />
+              </label>
+            </section>
+
+            <section className="settings-card">
+              <div className="settings-card-header">
+                <Globe size={16} />
+                <h2>Universal Sections</h2>
               </div>
-              <input
-                type="checkbox"
-                checked={settings.includeSubprojectQuanta}
-                onChange={(e) =>
-                  onUpdateSettings({
-                    ...settings,
-                    includeSubprojectQuanta: e.target.checked,
-                  })
-                }
-              />
-            </label>
-          </section>
+              <p className="settings-hint">
+                Universal sections appear across every existing and future project. Create one
+                from any project’s Sections menu and check “Universal section”.
+              </p>
+              {universalSections.length > 0 ? (
+                <div className="universal-sections-chips">
+                  {universalSections.map((name) => (
+                    <span key={name} className="prism-ac-badge universal">
+                      /{name}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <p className="settings-hint">No universal sections yet.</p>
+              )}
+            </section>
+          </>
         )}
 
         {page === "tunnel" && (
           <>
+            <section className="settings-card">
+              <h2>Remote &gt;Device Relay</h2>
+              <label className="settings-toggle-row">
+                <div>
+                  <strong>Relay &gt;Device sends through your personal server</strong>
+                  <p className="settings-hint">
+                    {auth
+                      ? relayEnabled
+                        ? remoteDevices.length > 0
+                          ? `Active · ${plural(remoteDevices.length, "remote device")} reachable (${remoteDevices.map((d) => d.deviceName).join(", ")})`
+                          : "Active · waiting for other devices to register"
+                        : "Paused · only local Wi-Fi Tunnel transfers are active"
+                      : "Connect your Quanta server to deliver >Device sends when off local Wi-Fi."}
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={relayEnabled}
+                  disabled={!auth || !onToggleRelay}
+                  onChange={(e) => onToggleRelay?.(e.target.checked)}
+                />
+              </label>
+            </section>
+
             <section className="settings-card">
               <h2>Approved Save Paths (&gt;{snapshot.deviceName}/alias)</h2>
               <p className="settings-hint">
@@ -428,10 +533,12 @@ export default function SettingsView({
                 <button
                   type="button"
                   className="btn-secondary"
-                  onClick={async () => {
-                    const picked = await bridge.pickApprovedFolder();
-                    if (picked) setNewFolder(picked);
-                  }}
+                  onClick={() =>
+                    void attempt(async () => {
+                      const picked = await bridge.pickApprovedFolder();
+                      if (picked) setNewFolder(picked);
+                    }, "Could not choose a folder.")
+                  }
                 >
                   <FolderOpen size={14} /> {newFolder ? newFolder : "Choose folder…"}
                 </button>
@@ -457,14 +564,14 @@ export default function SettingsView({
                 <button
                   type="button"
                   className="btn-secondary"
-                  onClick={async () => {
-                    try {
-                      await bridge.rename(deviceName);
-                      onNotify("Device name saved.");
-                    } catch (err) {
-                      onNotify(err instanceof Error ? err.message : "Rename failed.");
-                    }
-                  }}
+                  disabled={!deviceName.trim() || deviceName.trim() === snapshot.deviceName}
+                  onClick={() =>
+                    void attempt(
+                      () => bridge.rename(deviceName.trim()),
+                      "Rename failed.",
+                      "Device name saved.",
+                    )
+                  }
                 >
                   Save Name
                 </button>
@@ -481,11 +588,7 @@ export default function SettingsView({
                   <button
                     type="button"
                     className="btn-danger"
-                    onClick={async () => {
-                      await bridge.unpair();
-                      setPairing(null);
-                      onNotify("Phone unlinked.");
-                    }}
+                    onClick={() => setConfirming("unlink")}
                   >
                     Unlink
                   </button>
@@ -508,14 +611,15 @@ export default function SettingsView({
                       type="button"
                       className="btn-primary"
                       disabled={!snapshot.addresses.length}
-                      onClick={async () => {
-                        try {
-                          const addr = selectedAddr || snapshot.addresses[0];
-                          setPairing(await bridge.pair(addr));
-                        } catch (err) {
-                          onNotify(err instanceof Error ? err.message : "Could not create QR.");
-                        }
-                      }}
+                      onClick={() =>
+                        void attempt(
+                          async () =>
+                            setPairing(
+                              await bridge.pair(selectedAddr || snapshot.addresses[0]),
+                            ),
+                          "Could not create QR.",
+                        )
+                      }
                     >
                       Generate Pairing QR
                     </button>
@@ -536,13 +640,7 @@ export default function SettingsView({
                 <input
                   type="checkbox"
                   checked={snapshot.autoCopy}
-                  onChange={(e) =>
-                    void bridge.preferences(
-                      e.target.checked,
-                      snapshot.notifications,
-                      snapshot.startup,
-                    )
-                  }
+                  onChange={(e) => setPreference({ autoCopy: e.target.checked })}
                 />
               </label>
               <label className="settings-toggle-row">
@@ -550,13 +648,7 @@ export default function SettingsView({
                 <input
                   type="checkbox"
                   checked={snapshot.notifications}
-                  onChange={(e) =>
-                    void bridge.preferences(
-                      snapshot.autoCopy,
-                      e.target.checked,
-                      snapshot.startup,
-                    )
-                  }
+                  onChange={(e) => setPreference({ notifications: e.target.checked })}
                 />
               </label>
               <label className="settings-toggle-row">
@@ -564,13 +656,7 @@ export default function SettingsView({
                 <input
                   type="checkbox"
                   checked={snapshot.startup}
-                  onChange={(e) =>
-                    void bridge.preferences(
-                      snapshot.autoCopy,
-                      snapshot.notifications,
-                      e.target.checked,
-                    )
-                  }
+                  onChange={(e) => setPreference({ startup: e.target.checked })}
                 />
               </label>
             </section>
@@ -633,8 +719,11 @@ export default function SettingsView({
                       className={"icon-picker-card" + (selected ? " active" : "")}
                       onClick={() => {
                         onUpdateSettings({ ...settings, appIcon: opt.id });
-                        void bridge.setAppIcon(opt.id);
-                        onNotify(`App icon set to ${opt.label}.`);
+                        void attempt(
+                          () => bridge.setAppIcon(opt.id),
+                          "Could not change the app icon.",
+                          `App icon set to ${opt.label}.`,
+                        );
                       }}
                     >
                       <img src={opt.src} alt={opt.label} className="icon-picker-img" />
@@ -652,15 +741,17 @@ export default function SettingsView({
             <section className="settings-card">
               <h2>Local Entanglement Store</h2>
               <p className="settings-hint">
-                {projectsCount} project(s) and {quantaCount} quanta stored in local SQLite.
-                Any items captured before connecting to your server automatically merge into your account database.
+                {plural(projectsCount, "project")} and {quantaCount} quanta stored in local SQLite.
+                Any items captured before connecting to your server automatically merge into your
+                account database.
               </p>
               {auth && (
                 <div>
                   <button
                     type="button"
                     className="btn-secondary"
-                    onClick={() => void onSyncNow()}
+                    disabled={syncing}
+                    onClick={() => void syncNow()}
                   >
                     <RefreshCw size={14} /> Force push &amp; pull sync
                   </button>
@@ -676,7 +767,7 @@ export default function SettingsView({
                 JSON (or multi-file ZIP when large). Importing into a fresh Quanta instance
                 restores the entire app state.
               </p>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+              <div className="settings-inline-actions wrap">
                 {onExportBackup && (
                   <>
                     <button
@@ -713,17 +804,59 @@ export default function SettingsView({
                 <p className="settings-hint">
                   Send quanta from Shortcuts, curl, or AI agents with your Bearer token:
                 </p>
-                <div className="settings-hint" style={{ fontFamily: "ui-monospace, Menlo, monospace", fontSize: 12 }}>
-                  <div>Capture: <code>POST {auth.endpoint}/v1/capture</code></div>
-                  <div>MCP HTTP: <code>POST {auth.endpoint}/mcp</code></div>
-                  <div>Projects: <code>GET {auth.endpoint}/v1/projects</code></div>
-                  <div>Search: <code>GET {auth.endpoint}/v1/search?q=...</code></div>
+                <div className="settings-api-list">
+                  <div>
+                    Capture: <code>POST {auth.endpoint}/v1/capture</code>
+                  </div>
+                  <div>
+                    MCP HTTP: <code>POST {auth.endpoint}/mcp</code>
+                  </div>
+                  <div>
+                    Projects: <code>GET {auth.endpoint}/v1/projects</code>
+                  </div>
+                  <div>
+                    Search: <code>GET {auth.endpoint}/v1/search?q=...</code>
+                  </div>
                 </div>
               </section>
             )}
           </>
         )}
       </div>
+
+      {confirming === "disconnect" && (
+        <Dialog
+          title="Disconnect from your server?"
+          confirmLabel="Disconnect"
+          danger
+          onConfirm={() => attempt(onDisconnect, "Could not disconnect.")}
+          onClose={() => setConfirming(null)}
+        >
+          <p className="modal-copy">
+            Syncing stops on this computer until you sign in again.
+          </p>
+        </Dialog>
+      )}
+      {confirming === "unlink" && (
+        <Dialog
+          title={`Unlink ${snapshot.peerName ?? "this phone"}?`}
+          confirmLabel="Unlink"
+          danger
+          onConfirm={() =>
+            attempt(
+              async () => {
+                await bridge.unpair();
+                setPairing(null);
+              },
+              "Could not unlink.",
+              "Phone unlinked.",
+            )
+          }
+          onClose={() => setConfirming(null)}
+        >
+          <p className="modal-copy">You’ll need to scan a new code to use Tunnel again.</p>
+        </Dialog>
+      )}
     </div>
   );
 }

@@ -29,7 +29,9 @@ function makeTheme(
           [F.surfaceContainer, color(card)],
           [F.surfaceContainerHigh, color(paper)],
           [F.surfaceContainerHighest, color(paper)],
-          [F.onSurface, color("#344640")],
+          [F.onSurface, color("#2f403a")],
+          // Quiet enough to recede behind note text, still 4.5:1 on every light surface.
+          [F.onSurfaceVariant, color("#5a6b64")],
         ],
         dark: [
           [F.surface, color("#3e4d60")],

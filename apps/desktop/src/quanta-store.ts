@@ -13,12 +13,14 @@ import {
   type QuantaRuntime,
   type QuantaSettings,
   type SectionRecord,
+  type SidebarGroupRecord,
 } from "@quanta/shared/quanta";
 import { bridge } from "./bridge";
 
 const SETTINGS_KEY = "quanta-settings-v1";
 const LOCAL_ACCOUNT_KEY = "0".repeat(64);
 const MERGED_LOCAL_PREFIX = "quanta-merged-local-v1:";
+const UPLOADED_BLOBS_PREFIX = "quanta-uploaded-blobs-v1:";
 
 export function loadQuantaSettings(): QuantaSettings {
   try {
@@ -94,30 +96,39 @@ function persistedExecutor(
   database: Database,
   accountKey: string,
   onSaveError: (msg: string) => void,
-): SqlExecutor & { flushNow(): Promise<void> } {
+): SqlExecutor {
   const inner = new SqlJsExecutor(database);
   let dirty = false;
-  let saving = false;
+  let saving: Promise<void> | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
+  let failures = 0;
 
-  const flush = async () => {
-    if (saving || !dirty || closed) return;
-    saving = true;
+  const save = async () => {
     dirty = false;
     try {
-      const bytes = database.export();
-      await bridge.saveQuantaDb(accountKey, bytes);
+      await bridge.saveQuantaDb(accountKey, database.export());
+      failures = 0;
     } catch (error) {
       dirty = true;
-      onSaveError(
-        error instanceof Error ? error.message : "Could not save local database.",
-      );
-    } finally {
-      saving = false;
-      if (dirty && !closed) {
-        timer = setTimeout(() => void flush(), 400);
+      // Report the first failure only; the retries back off quietly.
+      if (failures++ === 0) {
+        onSaveError(
+          error instanceof Error ? error.message : "Could not save local database.",
+        );
       }
+    }
+  };
+
+  const flush = async () => {
+    if (saving) return saving;
+    if (!dirty || closed) return;
+    saving = save();
+    await saving;
+    saving = null;
+    if (dirty && !closed) {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => void flush(), Math.min(400 * 2 ** failures, 15_000));
     }
   };
 
@@ -143,20 +154,16 @@ function persistedExecutor(
     dataVersion(): Promise<number> {
       return inner.dataVersion();
     },
-    async flushNow(): Promise<void> {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      await flush();
-    },
     async close(): Promise<void> {
       if (timer) {
         clearTimeout(timer);
         timer = null;
       }
-      if (dirty) await flush();
+      // Wait for a save already in flight, then write anything that changed meanwhile.
+      if (saving) await saving;
       closed = true;
+      if (timer) clearTimeout(timer);
+      if (dirty) await save();
       await inner.close();
     },
   };
@@ -172,7 +179,7 @@ export async function openDesktopQuanta(options: {
     ? await sha256HexText(`${options.auth.endpoint}:${options.auth.accountId}`)
     : LOCAL_ACCOUNT_KEY;
   const saved = await bridge.loadQuantaDb(accountKey);
-  const database = saved ? new SQL.Database(new Uint8Array(saved)) : new SQL.Database();
+  const database = saved ? new SQL.Database(saved) : new SQL.Database();
   const executor = persistedExecutor(database, accountKey, options.onSaveError);
 
   const runtime = await openQuantaDb({
@@ -194,9 +201,13 @@ export async function openDesktopQuanta(options: {
     try {
       const localBytes = await bridge.loadQuantaDb(LOCAL_ACCOUNT_KEY);
       if (localBytes) {
-        const localSql = new SQL.Database(new Uint8Array(localBytes));
+        const localSql = new SQL.Database(localBytes);
         try {
           const dump: LocalQuantaDump = {
+            sidebarGroups: readSqlJsDocs<SidebarGroupRecord>(
+              localSql,
+              "c_quanta_sidebar_groups",
+            ),
             projects: readSqlJsDocs<ProjectRecord>(localSql, "c_quanta_projects"),
             sections: readSqlJsDocs<SectionRecord>(localSql, "c_quanta_sections"),
             items: readSqlJsDocs<QuantaRecord>(localSql, "c_quanta_items"),
@@ -241,4 +252,28 @@ export async function saveAuthRecord(record: QuantaAuthRecord): Promise<void> {
 
 export async function clearAuthRecord(): Promise<void> {
   await bridge.clearQuantaSecret();
+}
+
+/** Blob ids this computer has already confirmed on the given server account. */
+export function loadUploadedBlobs(auth: QuantaAuthRecord): Set<string> {
+  try {
+    const raw = JSON.parse(
+      localStorage.getItem(`${UPLOADED_BLOBS_PREFIX}${auth.endpoint}:${auth.accountId}`) ??
+        "[]",
+    ) as unknown;
+    return new Set(Array.isArray(raw) ? raw.map(String) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveUploadedBlobs(auth: QuantaAuthRecord, ids: ReadonlySet<string>): void {
+  try {
+    localStorage.setItem(
+      `${UPLOADED_BLOBS_PREFIX}${auth.endpoint}:${auth.accountId}`,
+      JSON.stringify([...ids]),
+    );
+  } catch {
+    /* Only a cache: a full store means the server is asked again next time. */
+  }
 }

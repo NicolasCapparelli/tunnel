@@ -212,7 +212,10 @@ export function createConnection(
         .catch((e) => options.onError?.(String(e.message ?? e)));
     },
     stop: () => {
-      void native.stop(options.credentials.serverId).then(refresh);
+      void native
+        .stop(options.credentials.serverId)
+        .then(refresh)
+        .catch((e) => options.onError?.(String(e.message ?? e)));
     },
     dispose: () => {
       disposed = true;

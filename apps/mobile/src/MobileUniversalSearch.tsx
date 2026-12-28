@@ -23,7 +23,6 @@ import {
   Sparkles,
   X,
 } from "lucide-react-native";
-import { useAuroraTokens, nativeColor } from "@aurora/react-native";
 import type {
   ProjectRecord,
   QuantaRecord,
@@ -31,6 +30,8 @@ import type {
   SectionRecord,
 } from "@quanta/shared/quanta";
 import { runUniversalSearch } from "@quanta/shared/search";
+import { useColors } from "./colors";
+import { type } from "./type";
 
 export interface MobileUniversalSearchProps {
   visible: boolean;
@@ -72,18 +73,7 @@ export default function MobileUniversalSearch({
   onSelectSingularity,
   onSelectQuanta,
 }: MobileUniversalSearchProps) {
-  const tokens = useAuroraTokens();
-  const c = {
-    surface: nativeColor(tokens.surface),
-    paper: nativeColor(tokens.surfaceContainer),
-    deep: nativeColor(tokens.surfaceContainerLow),
-    inset: nativeColor(tokens.surfaceContainerHighest),
-    ink: nativeColor(tokens.onSurface),
-    muted: nativeColor(tokens.onSurfaceVariant),
-    primary: nativeColor(tokens.primary),
-    onPrimary: nativeColor(tokens.onPrimary),
-    line: nativeColor(tokens.outlineVariant),
-  };
+  const c = useColors();
 
   const [query, setQuery] = useState("");
   const [chip, setChip] = useState<FilterChipId>("all");
@@ -146,6 +136,7 @@ export default function MobileUniversalSearch({
       visible={visible}
       animationType="slide"
       presentationStyle="fullScreen"
+      statusBarTranslucent
       onRequestClose={onClose}
     >
       <SafeAreaView
@@ -153,19 +144,9 @@ export default function MobileUniversalSearch({
         edges={["top", "bottom"]}
       >
         {/* Top search bar */}
-        <View
-          style={[
-            styles.header,
-            { backgroundColor: c.deep, borderBottomColor: c.line },
-          ]}
-        >
-          <View
-            style={[
-              styles.searchBox,
-              { backgroundColor: c.inset, borderColor: c.line },
-            ]}
-          >
-            <Search size={17} color={c.primary} />
+        <View style={styles.header}>
+          <View style={[styles.searchBox, c.raised]}>
+            <Search size={17} color={c.muted} />
             <TextInput
               ref={inputRef}
               style={[styles.input, { color: c.ink }]}
@@ -189,11 +170,11 @@ export default function MobileUniversalSearch({
           </View>
           <Pressable
             onPress={onClose}
-            style={styles.cancelBtn}
+            style={[styles.cancelBtn, c.raised]}
             accessibilityRole="button"
             accessibilityLabel="Close search"
           >
-            <Text style={[styles.cancelText, { color: c.primary }]}>Done</Text>
+            <Text style={[styles.cancelText, { color: c.ink }]}>Done</Text>
           </Pressable>
         </View>
 
@@ -201,8 +182,8 @@ export default function MobileUniversalSearch({
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
-          style={[styles.chipsScroll, { borderBottomColor: c.line }]}
-          contentContainerStyle={styles.chipsContent}
+          style={styles.chipsScroll}
+          contentContainerStyle={[styles.chipsContent, { backgroundColor: c.inset }]}
         >
           {CHIPS.map((item) => {
             const active = chip === item.id;
@@ -212,31 +193,28 @@ export default function MobileUniversalSearch({
                 onPress={() => setChip(item.id)}
                 style={[
                   styles.chip,
-                  {
-                    backgroundColor: active ? c.primary : c.inset,
-                    borderColor: active ? c.primary : c.line,
-                  },
+                  active && { backgroundColor: c.paper, boxShadow: c.shadowTap },
                 ]}
               >
                 {item.id === "projects" && (
-                  <Folder size={13} color={active ? c.onPrimary : c.muted} />
+                  <Folder size={13} color={active ? c.ink : c.muted} />
                 )}
                 {item.id === "tasks" && (
-                  <CheckSquare size={13} color={active ? c.onPrimary : c.muted} />
+                  <CheckSquare size={13} color={active ? c.ink : c.muted} />
                 )}
                 {item.id === "pinned" && (
-                  <Pin size={13} color={active ? c.onPrimary : c.muted} />
+                  <Pin size={13} color={active ? c.ink : c.muted} />
                 )}
                 {item.id === "images" && (
-                  <ImageIcon size={13} color={active ? c.onPrimary : c.muted} />
+                  <ImageIcon size={13} color={active ? c.ink : c.muted} />
                 )}
                 {item.id === "files" && (
-                  <File size={13} color={active ? c.onPrimary : c.muted} />
+                  <File size={13} color={active ? c.ink : c.muted} />
                 )}
                 <Text
                   style={[
                     styles.chipText,
-                    { color: active ? c.onPrimary : c.ink },
+                    { color: active ? c.ink : c.muted },
                   ]}
                 >
                   {item.label}
@@ -254,11 +232,11 @@ export default function MobileUniversalSearch({
         >
           {totalCount === 0 ? (
             <View style={styles.empty}>
-              <Text style={[styles.emptyTitle, { color: c.ink }]}>
-                No results found
+              <Text style={[type.heading, { color: c.ink }]}>
+                Nothing matches yet
               </Text>
-              <Text style={[styles.emptyHint, { color: c.muted }]}>
-                Try free text or operators like has:image, has:task, is:pinned, or in:@Project.
+              <Text style={[type.empty, { color: c.muted }]}>
+                Try free text or filters like has:image, has:task, is:pinned, or in:@Project.
               </Text>
             </View>
           ) : (
@@ -266,7 +244,7 @@ export default function MobileUniversalSearch({
               {(showSingularityJump || visibleProjects.length > 0) && (
                 <View style={styles.section}>
                   <Text style={[styles.sectionLabel, { color: c.muted }]}>
-                    PROJECTS
+                    Projects
                   </Text>
                   {showSingularityJump && (
                     <Pressable
@@ -276,7 +254,11 @@ export default function MobileUniversalSearch({
                       }}
                       style={[
                         styles.row,
-                        { backgroundColor: c.paper, borderColor: c.line },
+                        {
+                          backgroundColor: c.paper,
+                          borderColor: c.hairline,
+                          boxShadow: c.shadowTap,
+                        },
                       ]}
                     >
                       <View
@@ -304,7 +286,11 @@ export default function MobileUniversalSearch({
                       }}
                       style={[
                         styles.row,
-                        { backgroundColor: c.paper, borderColor: c.line },
+                        {
+                          backgroundColor: c.paper,
+                          borderColor: c.hairline,
+                          boxShadow: c.shadowTap,
+                        },
                       ]}
                     >
                       <View
@@ -341,7 +327,7 @@ export default function MobileUniversalSearch({
               {visibleSections.length > 0 && (
                 <View style={styles.section}>
                   <Text style={[styles.sectionLabel, { color: c.muted }]}>
-                    SECTIONS
+                    Sections
                   </Text>
                   {visibleSections.map((item) => (
                     <Pressable
@@ -352,7 +338,11 @@ export default function MobileUniversalSearch({
                       }}
                       style={[
                         styles.row,
-                        { backgroundColor: c.paper, borderColor: c.line },
+                        {
+                          backgroundColor: c.paper,
+                          borderColor: c.hairline,
+                          boxShadow: c.shadowTap,
+                        },
                       ]}
                     >
                       <View
@@ -382,7 +372,7 @@ export default function MobileUniversalSearch({
               {visibleQuanta.length > 0 && (
                 <View style={styles.section}>
                   <Text style={[styles.sectionLabel, { color: c.muted }]}>
-                    QUANTA
+                    Quanta
                   </Text>
                   {visibleQuanta.map((item) => (
                     <Pressable
@@ -397,7 +387,11 @@ export default function MobileUniversalSearch({
                       }}
                       style={[
                         styles.row,
-                        { backgroundColor: c.paper, borderColor: c.line },
+                        {
+                          backgroundColor: c.paper,
+                          borderColor: c.hairline,
+                          boxShadow: c.shadowTap,
+                        },
                       ]}
                     >
                       <View
@@ -424,7 +418,7 @@ export default function MobileUniversalSearch({
                             style={[styles.rowSub, { color: c.muted }]}
                           >
                             {item.projectName
-                              ? `@${item.projectName}${item.sectionName ? ` /${item.sectionName}` : ""}`
+                              ? `${item.projectName}${item.sectionName ? ` /${item.sectionName}` : ""}`
                               : "Singularity"}
                           </Text>
                           {item.quanta.kind && item.quanta.kind !== "note" && (
@@ -468,97 +462,104 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 10,
     paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
+    paddingTop: 10,
+    paddingBottom: 8,
   },
   searchBox: {
     flex: 1,
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    paddingHorizontal: 12,
-    height: 42,
-    borderRadius: 12,
-    borderWidth: 1,
+    paddingHorizontal: 14,
+    height: 46,
+    borderRadius: 23,
   },
   input: {
     flex: 1,
-    fontSize: 15,
+    fontSize: 15.5,
+    fontFamily: "DMSans_400Regular",
     paddingVertical: 0,
   },
   cancelBtn: {
-    paddingHorizontal: 4,
-    paddingVertical: 8,
+    height: 46,
+    paddingHorizontal: 16,
+    borderRadius: 23,
+    alignItems: "center",
+    justifyContent: "center",
   },
   cancelText: {
-    fontSize: 15,
-    fontWeight: "600",
+    fontSize: 14.5,
+    fontFamily: "DMSans_600SemiBold",
   },
   chipsScroll: {
     flexGrow: 0,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    alignSelf: "flex-start",
+    maxWidth: "100%",
+    marginHorizontal: 14,
+    marginBottom: 4,
+    borderRadius: 16,
   },
   chipsContent: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
+    gap: 2,
+    padding: 4,
+    borderRadius: 16,
   },
   chip: {
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
     paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 999,
-    borderWidth: 1,
+    paddingVertical: 8,
+    borderRadius: 12,
   },
   chipText: {
-    fontSize: 13,
-    fontWeight: "600",
+    fontSize: 13.5,
+    fontFamily: "DMSans_500Medium",
   },
   results: {
     flex: 1,
   },
   resultsContent: {
     padding: 14,
-    gap: 16,
+    gap: 18,
   },
   section: {
     gap: 8,
   },
   sectionLabel: {
-    fontSize: 11,
-    fontWeight: "700",
-    letterSpacing: 0.7,
-    marginLeft: 4,
+    fontSize: 13,
+    fontFamily: "DMSans_500Medium",
+    marginLeft: 6,
   },
   row: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 11,
-    padding: 11,
-    borderRadius: 13,
+    gap: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: 18,
     borderWidth: 1,
   },
   iconBox: {
     width: 34,
     height: 34,
-    borderRadius: 10,
+    borderRadius: 11,
     alignItems: "center",
     justifyContent: "center",
   },
   rowBody: {
     flex: 1,
-    gap: 3,
+    gap: 2,
   },
   rowTitle: {
-    fontSize: 14.5,
-    fontWeight: "600",
+    fontSize: 15.5,
+    fontFamily: "DMSans_500Medium",
   },
   rowSub: {
     fontSize: 12.5,
+    fontFamily: "DMSans_400Regular",
   },
   metaRow: {
     flexDirection: "row",
@@ -568,7 +569,7 @@ const styles = StyleSheet.create({
   },
   metaBadge: {
     fontSize: 11,
-    fontWeight: "600",
+    fontFamily: "DMSans_600SemiBold",
     paddingHorizontal: 6,
     paddingVertical: 1,
     borderRadius: 6,
@@ -580,18 +581,9 @@ const styles = StyleSheet.create({
     gap: 3,
   },
   empty: {
-    paddingVertical: 48,
-    paddingHorizontal: 24,
+    paddingVertical: 56,
+    paddingHorizontal: 28,
     alignItems: "center",
     gap: 8,
-  },
-  emptyTitle: {
-    fontSize: 16,
-    fontWeight: "600",
-  },
-  emptyHint: {
-    fontSize: 13.5,
-    textAlign: "center",
-    lineHeight: 20,
   },
 });

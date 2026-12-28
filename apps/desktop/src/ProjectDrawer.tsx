@@ -1,18 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  FileDown,
+  FolderInput,
   FolderPlus,
-  Hash,
   ListPlus,
   Lock,
   LockOpen,
   MoreHorizontal,
+  Pencil,
   Plus,
+  Slash,
   Sparkles,
   Trash2,
-  Pencil,
-  FolderInput,
 } from "lucide-react";
 import {
   buildProjectTree,
@@ -28,6 +29,10 @@ import {
   type ResolvedSidebarDrop,
   type SidebarDropRect,
 } from "@quanta/shared/sidebar-dnd";
+import { Dialog, useMenuDismiss } from "./Dialog";
+
+/** Changes resolve to false when they failed, so their dialog stays open. */
+type Change = Promise<boolean>;
 
 interface ProjectDrawerProps {
   open: boolean;
@@ -45,31 +50,32 @@ interface ProjectDrawerProps {
     name: string,
     parentId: string | null,
     groupId?: string | null,
-  ) => Promise<void>;
+  ) => Change;
   onCreateSection: (
     projectId: string,
     name: string,
     options?: { universal?: boolean },
-  ) => Promise<void>;
+  ) => Change;
   onSetProjectLock?: (
     projectId: string,
     options: { locked: boolean; passphrase?: string },
-  ) => Promise<void>;
+  ) => Change;
   onDropFilesToProject?: (projectId: string, files: File[]) => Promise<void>;
-  onRenameProject: (projectId: string, name: string) => Promise<void>;
-  onMoveProject: (projectId: string, newParentId: string | null) => Promise<void>;
+  onExportMarkdown?: (project: ProjectRecord) => void;
+  onRenameProject: (projectId: string, name: string) => Change;
+  onMoveProject: (projectId: string, newParentId: string | null) => Change;
   onArrangeProject: (options: {
     projectId: string;
     parentId: string | null;
     groupId: string | null;
     beforeProjectId?: string | null;
     afterProjectId?: string | null;
-  }) => Promise<void>;
-  onDeleteProject: (projectId: string) => Promise<void>;
-  onCreateSidebarGroup: (name: string) => Promise<void>;
-  onRenameSidebarGroup: (groupId: string, name: string) => Promise<void>;
-  onDeleteSidebarGroup: (groupId: string) => Promise<void>;
-  onReorderSidebarGroups: (orderedIds: string[]) => Promise<void>;
+  }) => Change;
+  onDeleteProject: (projectId: string) => Change;
+  onCreateSidebarGroup: (name: string) => Change;
+  onRenameSidebarGroup: (groupId: string, name: string) => Change;
+  onDeleteSidebarGroup: (groupId: string) => Change;
+  onReorderSidebarGroups: (orderedIds: string[]) => Change;
 }
 
 type PendingDrag = {
@@ -80,6 +86,16 @@ type PendingDrag = {
   startY: number;
   active: boolean;
 };
+
+const COLLAPSED_KEY = "quanta-drawer-collapsed";
+function loadCollapsed(): Set<string> {
+  try {
+    const ids: unknown = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? "[]");
+    return new Set(Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
 
 export default function ProjectDrawer({
   open,
@@ -94,6 +110,7 @@ export default function ProjectDrawer({
   onCreateSection,
   onSetProjectLock,
   onDropFilesToProject,
+  onExportMarkdown,
   onRenameProject,
   onMoveProject,
   onArrangeProject,
@@ -142,8 +159,18 @@ export default function ProjectDrawer({
     return map;
   }, [roots, sortedGroups]);
 
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
-  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+  // Ids of collapsed projects and sidebar sections, remembered on this device.
+  const [collapsed, setCollapsed] = useState(loadCollapsed);
+  useEffect(() => {
+    localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsed]));
+  }, [collapsed]);
+  const expand = useCallback((ids: readonly string[]) => {
+    setCollapsed((prev) =>
+      ids.some((id) => prev.has(id))
+        ? new Set([...prev].filter((id) => !ids.includes(id)))
+        : prev,
+    );
+  }, []);
   const [creatingUnder, setCreatingUnder] = useState<{
     kind: "project" | "section" | "group";
     parentId: string | null;
@@ -154,7 +181,8 @@ export default function ProjectDrawer({
   const [newName, setNewName] = useState("");
   const [newSectionUniversal, setNewSectionUniversal] = useState(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
-  const [groupMenuFor, setGroupMenuFor] = useState<string | null>(null);
+  const closeMenu = useCallback(() => setMenuFor(null), []);
+  useMenuDismiss(menuFor !== null, closeMenu);
   const [renaming, setRenaming] = useState<{
     kind: "project" | "group";
     id: string;
@@ -174,6 +202,23 @@ export default function ProjectDrawer({
   const pendingDragRef = useRef<PendingDrag | null>(null);
   const dropTargetRef = useRef<ResolvedSidebarDrop | null>(null);
   const suppressClickUntilRef = useRef(0);
+
+  // The open project is always visible in the tree, also when it was opened from elsewhere.
+  const activeId = activeSelection.kind === "project" ? activeSelection.projectId : null;
+  useEffect(() => {
+    const above: string[] = [];
+    let current = activeId ? projectById.get(activeId) : undefined;
+    while (current) {
+      if (current.groupId) above.push(current.groupId);
+      const parentId: string | null = current.parentId;
+      if (!parentId || above.includes(parentId)) break;
+      above.push(parentId);
+      current = projectById.get(parentId);
+    }
+    if (above.length) expand(above);
+    // Only when another project opens: collapsing around the open one stays possible.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId, activeId !== null && projectById.has(activeId)]);
 
   const [activeDrag, setActiveDrag] = useState<{
     kind: "project" | "group";
@@ -210,10 +255,14 @@ export default function ProjectDrawer({
       if (!root) return [];
       const nodes = root.querySelectorAll<HTMLElement>("[data-drop-kind]");
       const rects: SidebarDropRect[] = [];
+      const view = root.querySelector(".drawer-tree-scroll")?.getBoundingClientRect();
       for (const el of Array.from(nodes)) {
         const box = el.getBoundingClientRect();
         if (box.height <= 0) continue;
         const kind = el.dataset.dropKind;
+        // Rows scrolled out of sight must not catch a drop on the header above them.
+        if (kind !== "ungrouped" && view && (box.bottom <= view.top || box.top >= view.bottom))
+          continue;
         if (kind === "ungrouped") {
           rects.push({ kind: "ungrouped", top: box.top, bottom: box.bottom });
         } else if (kind === "group") {
@@ -256,7 +305,6 @@ export default function ProjectDrawer({
         if (dist < 5) return;
         pending.active = true;
         setMenuFor(null);
-        setGroupMenuFor(null);
       }
 
       e.preventDefault();
@@ -281,14 +329,28 @@ export default function ProjectDrawer({
       setDropTarget(resolved);
     };
 
-    const onPointerUp = () => {
-      const pending = pendingDragRef.current;
-      if (!pending) return;
-      const drop = dropTargetRef.current;
+    const endDrag = () => {
       pendingDragRef.current = null;
       dropTargetRef.current = null;
       setActiveDrag(null);
       setDropTarget(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !pendingDragRef.current?.active) return;
+      suppressClickUntilRef.current = Infinity; // Until the button is released.
+      window.addEventListener(
+        "pointerup",
+        () => (suppressClickUntilRef.current = Date.now() + 40),
+        { once: true },
+      );
+      endDrag();
+    };
+
+    const onPointerUp = () => {
+      const pending = pendingDragRef.current;
+      if (!pending) return;
+      const drop = dropTargetRef.current;
+      endDrag();
 
       if (!pending.active) return;
       suppressClickUntilRef.current = Date.now() + 40;
@@ -303,17 +365,9 @@ export default function ProjectDrawer({
         });
         void latestRef.current.onArrangeProject(cmd);
         if (drop.kind === "project" && drop.position === "inside") {
-          setCollapsed((prev) => {
-            const next = new Set(prev);
-            next.delete(drop.targetProject.id);
-            return next;
-          });
+          expand([drop.targetProject.id]);
         } else if (drop.kind === "group" && drop.groupId) {
-          setCollapsedGroups((prev) => {
-            const next = new Set(prev);
-            next.delete(drop.groupId!);
-            return next;
-          });
+          expand([drop.groupId]);
         }
       } else if (pending.kind === "group" && drop.kind === "reorder-group") {
         const nextIds = buildGroupReorderIds({
@@ -330,19 +384,20 @@ export default function ProjectDrawer({
 
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
-    window.addEventListener("pointercancel", onPointerUp);
+    window.addEventListener("pointercancel", endDrag);
+    window.addEventListener("blur", endDrag);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
-      window.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("pointercancel", endDrag);
+      window.removeEventListener("blur", endDrag);
+      window.removeEventListener("keydown", onKeyDown);
     };
-  }, []);
+  }, [expand]);
 
   useEffect(() => {
-    if (!open) {
-      setMenuFor(null);
-      setGroupMenuFor(null);
-    }
+    if (!open) setMenuFor(null);
   }, [open]);
 
   const isInteractiveChild = (target: EventTarget | null) => {
@@ -355,15 +410,6 @@ export default function ProjectDrawer({
 
   const toggleCollapse = (id: string) => {
     setCollapsed((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const toggleGroupCollapse = (id: string) => {
-    setCollapsedGroups((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -384,7 +430,6 @@ export default function ProjectDrawer({
       dropTarget.targetProject.id === node.project.id
         ? dropTarget.position
         : null;
-
     const isFileDropHover = fileHoverProjectId === node.project.id;
     const isLocked = Boolean(node.project.locked);
     const isUnlockedNow = unlockedProjectIds?.has(node.project.id) ?? false;
@@ -451,6 +496,7 @@ export default function ProjectDrawer({
           <button
             type="button"
             className="tree-label-btn"
+            aria-current={isActive ? "page" : undefined}
             onClick={() => {
               if (Date.now() < suppressClickUntilRef.current) return;
               onSelectProject(node.project.id);
@@ -472,7 +518,7 @@ export default function ProjectDrawer({
             )}
           </button>
 
-          <div className="tree-row-actions">
+          <div className={"tree-row-actions" + (menuFor === node.project.id ? " open" : "")}>
             <button
               type="button"
               className="tree-icon-btn"
@@ -495,10 +541,12 @@ export default function ProjectDrawer({
               type="button"
               className="tree-icon-btn"
               title="Project options"
+              data-menu=""
+              aria-haspopup="menu"
+              aria-expanded={menuFor === node.project.id}
               aria-label={`Options for ${node.project.name}`}
               onClick={(e) => {
                 e.stopPropagation();
-                setGroupMenuFor(null);
                 setMenuFor((cur) =>
                   cur === node.project.id ? null : node.project.id,
                 );
@@ -509,7 +557,7 @@ export default function ProjectDrawer({
           </div>
 
           {menuFor === node.project.id && (
-            <div className="tree-context-menu" onMouseLeave={() => setMenuFor(null)}>
+            <div className="tree-context-menu" data-menu="">
               <button
                 type="button"
                 onClick={() => {
@@ -538,7 +586,7 @@ export default function ProjectDrawer({
                   setMenuFor(null);
                 }}
               >
-                <Hash size={13} /> New /section
+                <Slash size={13} /> New section
               </button>
               {onSetProjectLock && (
                 <button
@@ -551,6 +599,17 @@ export default function ProjectDrawer({
                 >
                   {isLocked ? <LockOpen size={13} /> : <Lock size={13} />}
                   {isLocked ? "Lock settings…" : "Lock project…"}
+                </button>
+              )}
+              {onExportMarkdown && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onExportMarkdown(node.project);
+                    setMenuFor(null);
+                  }}
+                >
+                  <FileDown size={13} /> Export Markdown
                 </button>
               )}
               <button
@@ -607,169 +666,137 @@ export default function ProjectDrawer({
         (activeDrag ? " is-dragging" : "")
       }
       aria-label="Projects drawer"
-      aria-hidden={!open}
+      inert={!open}
     >
       <div className="project-drawer-inner">
         <div className="drawer-section">
-        <button
-          type="button"
-          className={
-            "drawer-singularity-btn" +
-            (activeSelection.kind === "singularity" ? " active" : "")
-          }
-          onClick={onSelectSingularity}
-        >
-          <Sparkles size={15} />
-          <span className="tree-name">Singularity</span>
-        </button>
-      </div>
-
-      {/* Ungrouped header & drop zone to pull projects out of sidebar sections */}
-      <div
-        data-drop-kind="ungrouped"
-        className={
-          "drawer-projects-header" +
-          (dropTarget?.kind === "group" && dropTarget.groupId === null
-            ? " drop-zone-active"
-            : "")
-        }
-      >
-        <span>PROJECTS</span>
-        <div className="drawer-header-actions">
           <button
             type="button"
-            className="tree-icon-btn"
-            title="New sidebar section"
-            aria-label="New sidebar section"
-            onClick={() => {
-              setCreatingUnder({
-                kind: "group",
-                parentId: null,
-                parentLabel: "Sidebar",
-              });
-              setNewName("");
-            }}
+            className={
+              "drawer-singularity-btn" +
+              (activeSelection.kind === "singularity" ? " active" : "")
+            }
+            onClick={onSelectSingularity}
           >
-            <ListPlus size={15} />
-          </button>
-          <button
-            type="button"
-            className="tree-icon-btn"
-            title="New project"
-            aria-label="New project"
-            onClick={() => {
-              setCreatingUnder({
-                kind: "project",
-                parentId: null,
-                groupId: null,
-                parentLabel: "Root",
-              });
-              setNewName("");
-            }}
-          >
-            <Plus size={15} />
+            <Sparkles size={15} />
+            <span className="tree-name">Singularity</span>
           </button>
         </div>
-      </div>
 
-      <div className="drawer-tree-scroll">
-        {/* Ungrouped root projects */}
-        {ungroupedRoots.map((root) => renderNode(root))}
+        {/* Ungrouped header & drop zone to pull projects out of sidebar sections */}
+        <div
+          data-drop-kind="ungrouped"
+          className={
+            "drawer-projects-header" +
+            (dropTarget?.kind === "group" && dropTarget.groupId === null
+              ? " drop-zone-active"
+              : "")
+          }
+        >
+          <span>Projects</span>
+          <div className="drawer-header-actions">
+            <button
+              type="button"
+              className="tree-icon-btn"
+              title="New sidebar section"
+              aria-label="New sidebar section"
+              onClick={() => {
+                setCreatingUnder({
+                  kind: "group",
+                  parentId: null,
+                  parentLabel: "Sidebar",
+                });
+                setNewName("");
+              }}
+            >
+              <ListPlus size={15} />
+            </button>
+            <button
+              type="button"
+              className="tree-icon-btn"
+              title="New project"
+              aria-label="New project"
+              onClick={() => {
+                setCreatingUnder({
+                  kind: "project",
+                  parentId: null,
+                  groupId: null,
+                  parentLabel: "Root",
+                });
+                setNewName("");
+              }}
+            >
+              <Plus size={15} />
+            </button>
+          </div>
+        </div>
 
-        {/* Discord-style collapsible sidebar sections */}
-        {sortedGroups.map((grp) => {
-          const isGrpCollapsed = collapsedGroups.has(grp.id);
-          const groupProjects = rootsByGroup.get(grp.id) ?? [];
-          const isProjectDropHere =
-            dropTarget?.kind === "group" && dropTarget.groupId === grp.id;
-          const groupReorderPos =
-            dropTarget?.kind === "reorder-group" &&
-            dropTarget.targetGroupId === grp.id
-              ? dropTarget.position
-              : null;
-          const isDraggingGroup =
-            activeDrag?.kind === "group" && activeDrag.id === grp.id;
+        <div className="drawer-tree-scroll">
+          {/* Ungrouped root projects */}
+          {ungroupedRoots.map((root) => renderNode(root))}
 
-          return (
-            <div key={grp.id} className="sidebar-group-block">
-              <div
-                data-drop-kind="group"
-                data-drop-id={grp.id}
-                onPointerDown={(e) => {
-                  if (e.button !== 0 || isInteractiveChild(e.target)) return;
-                  pendingDragRef.current = {
-                    kind: "group",
-                    id: grp.id,
-                    label: grp.name,
-                    startX: e.clientX,
-                    startY: e.clientY,
-                    active: false,
-                  };
-                }}
-                className={
-                  "sidebar-group-header" +
-                  (isDraggingGroup ? " dragging" : "") +
-                  (isProjectDropHere ? " drop-zone-active" : "") +
-                  (groupReorderPos ? ` drop-${groupReorderPos}` : "")
-                }
-              >
-                <button
-                  type="button"
-                  className="sidebar-group-toggle"
-                  onClick={() => {
-                    if (Date.now() < suppressClickUntilRef.current) return;
-                    toggleGroupCollapse(grp.id);
+          {/* Discord-style collapsible sidebar sections */}
+          {sortedGroups.map((grp) => {
+            const isGrpCollapsed = collapsed.has(grp.id);
+            const groupProjects = rootsByGroup.get(grp.id) ?? [];
+            const isProjectDropHere =
+              dropTarget?.kind === "group" && dropTarget.groupId === grp.id;
+            const groupReorderPos =
+              dropTarget?.kind === "reorder-group" &&
+              dropTarget.targetGroupId === grp.id
+                ? dropTarget.position
+                : null;
+            const isDraggingGroup =
+              activeDrag?.kind === "group" && activeDrag.id === grp.id;
+
+            return (
+              <div key={grp.id} className="sidebar-group-block">
+                <div
+                  data-drop-kind="group"
+                  data-drop-id={grp.id}
+                  onPointerDown={(e) => {
+                    if (e.button !== 0 || isInteractiveChild(e.target)) return;
+                    pendingDragRef.current = {
+                      kind: "group",
+                      id: grp.id,
+                      label: grp.name,
+                      startX: e.clientX,
+                      startY: e.clientY,
+                      active: false,
+                    };
                   }}
+                  className={
+                    "sidebar-group-header" +
+                    (isDraggingGroup ? " dragging" : "") +
+                    (isProjectDropHere ? " drop-zone-active" : "") +
+                    (groupReorderPos ? ` drop-${groupReorderPos}` : "")
+                  }
                 >
-                  <span className="sidebar-group-name">{grp.name}</span>
-                  {isGrpCollapsed ? (
-                    <ChevronRight size={13} />
-                  ) : (
-                    <ChevronDown size={13} />
-                  )}
-                </button>
-
-                <div className="sidebar-group-actions">
                   <button
                     type="button"
-                    className="tree-icon-btn"
-                    title={`New project in ${grp.name}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setCreatingUnder({
-                        kind: "project",
-                        parentId: null,
-                        groupId: grp.id,
-                        parentLabel: grp.name,
-                      });
-                      setNewName("");
-                      setGroupMenuFor(null);
+                    className="sidebar-group-toggle"
+                    aria-expanded={!isGrpCollapsed}
+                    onClick={() => {
+                      if (Date.now() < suppressClickUntilRef.current) return;
+                      toggleCollapse(grp.id);
                     }}
                   >
-                    <Plus size={13} />
+                    <span className="sidebar-group-name">{grp.name}</span>
+                    {isGrpCollapsed ? (
+                      <ChevronRight size={13} />
+                    ) : (
+                      <ChevronDown size={13} />
+                    )}
                   </button>
-                  <button
-                    type="button"
-                    className="tree-icon-btn"
-                    title="Section options"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setMenuFor(null);
-                      setGroupMenuFor((cur) => (cur === grp.id ? null : grp.id));
-                    }}
-                  >
-                    <MoreHorizontal size={13} />
-                  </button>
-                </div>
 
-                {groupMenuFor === grp.id && (
-                  <div
-                    className="tree-context-menu"
-                    onMouseLeave={() => setGroupMenuFor(null)}
-                  >
+                  <div className={"sidebar-group-actions" + (menuFor === grp.id ? " open" : "")}>
                     <button
                       type="button"
-                      onClick={() => {
+                      className="tree-icon-btn"
+                      title={`New project in ${grp.name}`}
+                      aria-label={`New project in ${grp.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
                         setCreatingUnder({
                           kind: "project",
                           parentId: null,
@@ -777,66 +804,100 @@ export default function ProjectDrawer({
                           parentLabel: grp.name,
                         });
                         setNewName("");
-                        setGroupMenuFor(null);
+                        setMenuFor(null);
                       }}
                     >
-                      <FolderPlus size={13} /> New project here
+                      <Plus size={13} />
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setRenaming({
-                          kind: "group",
-                          id: grp.id,
-                          value: grp.name,
-                        });
-                        setGroupMenuFor(null);
+                      className="tree-icon-btn"
+                      title="Section options"
+                      aria-label={`Options for ${grp.name}`}
+                      data-menu=""
+                      aria-haspopup="menu"
+                      aria-expanded={menuFor === grp.id}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setMenuFor((cur) => (cur === grp.id ? null : grp.id));
                       }}
                     >
-                      <Pencil size={13} /> Rename section
+                      <MoreHorizontal size={13} />
                     </button>
-                    <button
-                      type="button"
-                      className="danger"
-                      onClick={() => {
-                        setDeletingGroup(grp);
-                        setGroupMenuFor(null);
-                      }}
-                    >
-                      <Trash2 size={13} /> Delete section
-                    </button>
+                  </div>
+
+                  {menuFor === grp.id && (
+                    <div className="tree-context-menu" data-menu="">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreatingUnder({
+                            kind: "project",
+                            parentId: null,
+                            groupId: grp.id,
+                            parentLabel: grp.name,
+                          });
+                          setNewName("");
+                          setMenuFor(null);
+                        }}
+                      >
+                        <FolderPlus size={13} /> New project here
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRenaming({
+                            kind: "group",
+                            id: grp.id,
+                            value: grp.name,
+                          });
+                          setMenuFor(null);
+                        }}
+                      >
+                        <Pencil size={13} /> Rename section
+                      </button>
+                      <button
+                        type="button"
+                        className="danger"
+                        onClick={() => {
+                          setDeletingGroup(grp);
+                          setMenuFor(null);
+                        }}
+                      >
+                        <Trash2 size={13} /> Delete section
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {!isGrpCollapsed && (
+                  <div className="sidebar-group-list">
+                    {groupProjects.length === 0 ? (
+                      <div
+                        data-drop-kind="group"
+                        data-drop-id={grp.id}
+                        className={
+                          "sidebar-group-empty" +
+                          (isProjectDropHere ? " drop-zone-active" : "")
+                        }
+                      >
+                        Drag projects here
+                      </div>
+                    ) : (
+                      groupProjects.map((node) => renderNode(node))
+                    )}
                   </div>
                 )}
               </div>
+            );
+          })}
 
-              {!isGrpCollapsed && (
-                <div className="sidebar-group-list">
-                  {groupProjects.length === 0 ? (
-                    <div
-                      data-drop-kind="group"
-                      data-drop-id={grp.id}
-                      className={
-                        "sidebar-group-empty" +
-                        (isProjectDropHere ? " drop-zone-active" : "")
-                      }
-                    >
-                      Drag projects here
-                    </div>
-                  ) : (
-                    groupProjects.map((node) => renderNode(node))
-                  )}
-                </div>
-              )}
+          {roots.length === 0 && sortedGroups.length === 0 && (
+            <div className="drawer-empty">
+              No projects yet. Type <code>@Name</code> in Prism or click + above.
             </div>
-          );
-        })}
-
-        {roots.length === 0 && sortedGroups.length === 0 && (
-          <div className="drawer-empty">
-            No projects yet. Type <code>@Name</code> in Prism or click + above.
-          </div>
-        )}
-      </div>
+          )}
+        </div>
       </div>
 
       {/* Floating pointer drag ghost */}
@@ -854,339 +915,211 @@ export default function ProjectDrawer({
       )}
 
       {creatingUnder && (
-        <div className="quanta-modal-scrim" onClick={() => setCreatingUnder(null)}>
-          <form
-            className="quanta-modal"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (!newName.trim()) return;
-              if (creatingUnder.kind === "group") {
-                await onCreateSidebarGroup(newName.trim());
-              } else if (
-                creatingUnder.kind === "section" &&
-                creatingUnder.projectId
-              ) {
-                await onCreateSection(creatingUnder.projectId, newName.trim(), {
-                  universal: newSectionUniversal,
-                });
-              } else {
-                await onCreateProject(
-                  newName.trim(),
-                  creatingUnder.parentId,
-                  creatingUnder.groupId ?? null,
-                );
-              }
-              setCreatingUnder(null);
-              setNewName("");
-              setNewSectionUniversal(false);
-            }}
-          >
-            <h3>
-              {creatingUnder.kind === "group"
-                ? "New sidebar section"
+        <Dialog
+          title={
+            creatingUnder.kind === "group"
+              ? "New sidebar section"
+              : creatingUnder.kind === "section"
+                ? `New section in ${creatingUnder.parentLabel}`
+                : creatingUnder.parentId
+                  ? `New subproject in ${creatingUnder.parentLabel}`
+                  : creatingUnder.groupId
+                    ? `New project in ${creatingUnder.parentLabel}`
+                    : "New project"
+          }
+          confirmLabel="Create"
+          confirmDisabled={!newName.trim()}
+          onConfirm={() => {
+            const name = newName.trim();
+            if (creatingUnder.kind === "group") return onCreateSidebarGroup(name);
+            if (creatingUnder.kind === "section" && creatingUnder.projectId) {
+              return onCreateSection(creatingUnder.projectId, name, {
+                universal: newSectionUniversal,
+              });
+            }
+            return onCreateProject(name, creatingUnder.parentId, creatingUnder.groupId ?? null);
+          }}
+          onClose={() => {
+            setCreatingUnder(null);
+            setNewSectionUniversal(false);
+          }}
+        >
+          <input
+            autoFocus
+            className="quanta-input"
+            aria-label="Name"
+            placeholder={
+              creatingUnder.kind === "group"
+                ? "Section name (e.g. Work, Games)"
                 : creatingUnder.kind === "section"
-                  ? `New /section in ${creatingUnder.parentLabel}`
-                  : creatingUnder.parentId
-                    ? `New subproject in ${creatingUnder.parentLabel}`
-                    : creatingUnder.groupId
-                      ? `New project in ${creatingUnder.parentLabel}`
-                      : "New project"}
-            </h3>
-            <input
-              autoFocus
-              className="quanta-input"
-              placeholder={
-                creatingUnder.kind === "group"
-                  ? "Section name (e.g. Work, Games, Information)"
-                  : creatingUnder.kind === "section"
-                    ? "Section name (e.g. games, tasks)"
-                    : "Project name"
-              }
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-            />
-            {creatingUnder.kind === "section" && (
-              <label className="modal-check-row">
-                <input
-                  type="checkbox"
-                  checked={newSectionUniversal}
-                  onChange={(e) => setNewSectionUniversal(e.target.checked)}
-                />
-                <span>
-                  Universal section (add to all projects &amp; future projects)
-                </span>
-              </label>
-            )}
-            <div className="quanta-modal-actions">
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => setCreatingUnder(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="btn-primary"
-                disabled={!newName.trim()}
-              >
-                Create
-              </button>
-            </div>
-          </form>
-        </div>
+                  ? "Section name (e.g. Tasks)"
+                  : "Project name"
+            }
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+          />
+          {creatingUnder.kind === "section" && (
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={newSectionUniversal}
+                onChange={(e) => setNewSectionUniversal(e.target.checked)}
+              />
+              <span>Universal section (add to all &amp; future projects)</span>
+            </label>
+          )}
+        </Dialog>
       )}
 
       {renaming && (
-        <div className="quanta-modal-scrim" onClick={() => setRenaming(null)}>
-          <form
-            className="quanta-modal"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (!renaming.value.trim()) return;
-              if (renaming.kind === "group") {
-                await onRenameSidebarGroup(renaming.id, renaming.value.trim());
-              } else {
-                await onRenameProject(renaming.id, renaming.value.trim());
-              }
-              setRenaming(null);
-            }}
-          >
-            <h3>
-              {renaming.kind === "group" ? "Rename sidebar section" : "Rename project"}
-            </h3>
-            <input
-              autoFocus
-              className="quanta-input"
-              value={renaming.value}
-              onChange={(e) =>
-                setRenaming({ ...renaming, value: e.target.value })
-              }
-            />
-            <div className="quanta-modal-actions">
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => setRenaming(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="btn-primary"
-                disabled={!renaming.value.trim()}
-              >
-                Save
-              </button>
-            </div>
-          </form>
-        </div>
+        <Dialog
+          title={renaming.kind === "group" ? "Rename sidebar section" : "Rename project"}
+          confirmLabel="Save"
+          confirmDisabled={!renaming.value.trim()}
+          onConfirm={() =>
+            (renaming.kind === "group" ? onRenameSidebarGroup : onRenameProject)(
+              renaming.id,
+              renaming.value.trim(),
+            )
+          }
+          onClose={() => setRenaming(null)}
+        >
+          <input
+            autoFocus
+            className="quanta-input"
+            aria-label="Name"
+            value={renaming.value}
+            onFocus={(e) => e.target.select()}
+            onChange={(e) => setRenaming({ ...renaming, value: e.target.value })}
+          />
+        </Dialog>
       )}
 
       {moving && (
-        <div className="quanta-modal-scrim" onClick={() => setMoving(null)}>
-          <div className="quanta-modal" onClick={(e) => e.stopPropagation()}>
-            <h3>Move &ldquo;{moving.name}&rdquo; to…</h3>
-            <div className="move-target-list">
+        <Dialog title={`Move “${moving.name}” to…`} onClose={() => setMoving(null)}>
+          <div className="move-target-list">
+            {[
+              {
+                key: "root",
+                label: "Top level",
+                here: !moving.parentId && !groupById.has(moving.groupId ?? ""),
+                go: () =>
+                  onArrangeProject({ projectId: moving.id, parentId: null, groupId: null }),
+              },
+              ...sortedGroups.map((g) => ({
+                key: g.id,
+                label: `Section: ${g.name}`,
+                here: !moving.parentId && moving.groupId === g.id,
+                go: () =>
+                  onArrangeProject({ projectId: moving.id, parentId: null, groupId: g.id }),
+              })),
+              ...flat
+                .filter((n) => canDropProjectOnTarget(moving.id, n.project.id, projects))
+                .map((n) => ({
+                  key: n.project.id,
+                  label: n.fullPath,
+                  here: moving.parentId === n.project.id,
+                  go: () => onMoveProject(moving.id, n.project.id),
+                })),
+            ].map((target) => (
               <button
+                key={target.key}
                 type="button"
                 className="move-target-item"
-                onClick={async () => {
-                  await onArrangeProject({
-                    projectId: moving.id,
-                    parentId: null,
-                    groupId: null,
-                  });
-                  setMoving(null);
-                }}
+                disabled={target.here}
+                onClick={() => void target.go().then((ok) => ok && setMoving(null))}
               >
-                Top level (ungrouped)
+                {target.label}
+                {target.here && <span className="muted-note">now</span>}
               </button>
-              {sortedGroups.map((g) => (
-                <button
-                  key={g.id}
-                  type="button"
-                  className="move-target-item"
-                  onClick={async () => {
-                    await onArrangeProject({
-                      projectId: moving.id,
-                      parentId: null,
-                      groupId: g.id,
-                    });
-                    setMoving(null);
-                  }}
-                >
-                  Section: {g.name}
-                </button>
-              ))}
-              {flat
-                .filter((n) => canDropProjectOnTarget(moving.id, n.project.id, projects))
-                .map((n) => (
-                  <button
-                    key={n.project.id}
-                    type="button"
-                    className="move-target-item"
-                    onClick={async () => {
-                      await onMoveProject(moving.id, n.project.id);
-                      setMoving(null);
-                    }}
-                  >
-                    Inside: {n.fullPath}
-                  </button>
-                ))}
-            </div>
-            <div className="quanta-modal-actions">
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => setMoving(null)}
-              >
-                Cancel
-              </button>
-            </div>
+            ))}
           </div>
-        </div>
-      )}
-
-      {deleting && (
-        <div className="quanta-modal-scrim" onClick={() => setDeleting(null)}>
-          <div className="quanta-modal" onClick={(e) => e.stopPropagation()}>
-            <h3>Delete &ldquo;{deleting.name}&rdquo;?</h3>
-            <p className="modal-body-text">
-              This removes the project, its subprojects, sections, and any quanta
-              exclusive to it across all synced devices.
-            </p>
-            <div className="quanta-modal-actions">
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => setDeleting(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn-danger"
-                onClick={async () => {
-                  await onDeleteProject(deleting.id);
-                  setDeleting(null);
-                }}
-              >
-                Delete
-              </button>
-            </div>
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {lockingProject && onSetProjectLock && (
-        <div
-          className="quanta-modal-scrim"
-          onClick={() => setLockingProject(null)}
-        >
-          <form
-            className="quanta-modal"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (!lockPassphrase.trim() && !lockingProject.locked) return;
-              await onSetProjectLock(lockingProject.id, {
-                locked: true,
-                passphrase: lockPassphrase.trim() || undefined,
-              });
-              setLockingProject(null);
-              setLockPassphrase("");
-            }}
-          >
-            <h3>
-              {lockingProject.locked
-                ? `Lock settings for "${lockingProject.name}"`
-                : `Lock "${lockingProject.name}"`}
-            </h3>
-            <p className="modal-body-text">
-              Locked projects still accept new quanta from Prism with zero
-              friction, but opening them requires Touch ID / biometrics or this
-              passphrase.
-            </p>
-            <input
-              autoFocus
-              type="password"
-              className="quanta-input"
-              placeholder={
-                lockingProject.locked
-                  ? "New passphrase (optional to update)"
-                  : "Set passphrase"
-              }
-              value={lockPassphrase}
-              onChange={(e) => setLockPassphrase(e.target.value)}
-            />
-            <div className="quanta-modal-actions">
-              {lockingProject.locked && (
-                <button
-                  type="button"
-                  className="btn-danger"
-                  onClick={async () => {
-                    await onSetProjectLock(lockingProject.id, { locked: false });
-                    setLockingProject(null);
-                    setLockPassphrase("");
-                  }}
-                >
-                  Remove lock
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => setLockingProject(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="btn-primary"
-                disabled={!lockingProject.locked && !lockPassphrase.trim()}
-              >
-                {lockingProject.locked ? "Update passphrase" : "Lock project"}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {deletingGroup && (
-        <div
-          className="quanta-modal-scrim"
-          onClick={() => setDeletingGroup(null)}
-        >
-          <div className="quanta-modal" onClick={(e) => e.stopPropagation()}>
-            <h3>Delete section &ldquo;{deletingGroup.name}&rdquo;?</h3>
-            <p className="modal-body-text">
-              Projects inside this section will not be deleted — they will move
-              to your top-level ungrouped projects list.
-            </p>
-            <div className="quanta-modal-actions">
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => setDeletingGroup(null)}
-              >
-                Cancel
-              </button>
+        <Dialog
+          title={
+            lockingProject.locked
+              ? `Lock settings for “${lockingProject.name}”`
+              : `Lock “${lockingProject.name}”`
+          }
+          confirmLabel={lockingProject.locked ? "Update passphrase" : "Lock project"}
+          confirmDisabled={!lockingProject.locked && !lockPassphrase.trim()}
+          extraAction={
+            lockingProject.locked ? (
               <button
                 type="button"
                 className="btn-danger"
-                onClick={async () => {
-                  await onDeleteSidebarGroup(deletingGroup.id);
-                  setDeletingGroup(null);
-                }}
+                onClick={() =>
+                  void onSetProjectLock(lockingProject.id, { locked: false }).then((ok) => {
+                    if (ok) {
+                      setLockingProject(null);
+                      setLockPassphrase("");
+                    }
+                  })
+                }
               >
-                Delete section
+                Remove lock
               </button>
-            </div>
-          </div>
-        </div>
+            ) : undefined
+          }
+          onConfirm={() =>
+            onSetProjectLock(lockingProject.id, {
+              locked: true,
+              passphrase: lockPassphrase.trim() || undefined,
+            })
+          }
+          onClose={() => {
+            setLockingProject(null);
+            setLockPassphrase("");
+          }}
+        >
+          <p className="modal-copy">
+            Locked projects still accept new quanta from Prism with zero friction, but opening
+            them requires Touch ID or this passphrase.
+          </p>
+          <input
+            autoFocus
+            type="password"
+            className="quanta-input"
+            aria-label="Passphrase"
+            placeholder={
+              lockingProject.locked ? "New passphrase (optional to update)" : "Set passphrase"
+            }
+            value={lockPassphrase}
+            onChange={(e) => setLockPassphrase(e.target.value)}
+          />
+        </Dialog>
+      )}
+
+      {deleting && (
+        <Dialog
+          title={`Delete “${deleting.name}”?`}
+          confirmLabel="Delete"
+          danger
+          onConfirm={() => onDeleteProject(deleting.id)}
+          onClose={() => setDeleting(null)}
+        >
+          <p className="modal-copy">
+            This removes the project, its subprojects and sections, and any quanta found only
+            there, on all your synced devices.
+          </p>
+        </Dialog>
+      )}
+
+      {deletingGroup && (
+        <Dialog
+          title={`Delete section “${deletingGroup.name}”?`}
+          confirmLabel="Delete section"
+          danger
+          onConfirm={() => onDeleteSidebarGroup(deletingGroup.id)}
+          onClose={() => setDeletingGroup(null)}
+        >
+          <p className="modal-copy">
+            Its projects stay. They move to the top of your projects list.
+          </p>
+        </Dialog>
       )}
     </aside>
   );

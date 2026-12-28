@@ -2,6 +2,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { pipeline } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import {
@@ -22,6 +23,10 @@ const UI_FILES: Record<string, { file: string; mime: string }> = {
 
 const MAX_BLOB_BYTES = 250 * 1024 * 1024;
 const MAX_JSON_BYTES = 2_500_000;
+/** Proxies drop idle sockets, and a phone that lost its network never says goodbye. */
+const HINT_PING_MS = 30_000;
+const LOGIN_WINDOW_MS = 60_000;
+const MAX_LOGIN_FAILURES = 10;
 const BLOB_ID_RE = /^[a-zA-Z0-9._-]{8,128}$/;
 const RESTORE_KINDS = new Set([
   "commit",
@@ -73,6 +78,7 @@ export async function startQuantaServer(
   const store = new QuantaServerStore(config);
   const socketsByAccount = new Map<string, Set<WebSocket>>();
   const startedAt = Date.now();
+  let loginFailures: number[] = [];
 
   const countActiveSockets = () => {
     let n = 0;
@@ -117,7 +123,11 @@ export async function startQuantaServer(
   const httpServer = http.createServer(async (req, res) => {
     const reqStart = Date.now();
     let loggedAccount: string | null = null;
-    const url = new URL(req.url ?? "/", "http://localhost");
+    const url = parseUrl(req.url);
+    if (!url) {
+      sendJson(res, 400, { error: "Invalid request address." });
+      return;
+    }
     const pathname = url.pathname;
     if (pathname.startsWith("/v1/") || pathname === "/mcp") {
       res.once("finish", () => {
@@ -131,7 +141,8 @@ export async function startQuantaServer(
       });
     }
 
-    setCors(res);
+    // The dashboard's own data stays unreadable to other websites.
+    if (!pathname.startsWith("/api/")) setCors(res);
     if (req.method === "OPTIONS") {
       res.writeHead(204);
       res.end();
@@ -296,6 +307,14 @@ export async function startQuantaServer(
       }
 
       if (req.method === "POST" && pathname === "/v1/auth/login") {
+        const now = Date.now();
+        loginFailures = loginFailures.filter((at) => now - at < LOGIN_WINDOW_MS);
+        if (loginFailures.length >= MAX_LOGIN_FAILURES) {
+          throw new HttpError(
+            429,
+            "Too many failed sign-ins. Try again in a minute.",
+          );
+        }
         const body = (await readJsonBody(req)) as {
           password?: string;
           deviceLabel?: string;
@@ -311,6 +330,7 @@ export async function startQuantaServer(
           typeof body.accountId === "string" ? body.accountId : undefined,
         );
         if (!result) {
+          loginFailures.push(now);
           sendJson(res, 401, { error: "Invalid server password." });
           return;
         }
@@ -745,6 +765,9 @@ export async function startQuantaServer(
         }
 
         if (req.method === "PUT") {
+          if (Number(req.headers["content-length"]) > MAX_BLOB_BYTES) {
+            throw new HttpError(413, "Blob exceeds 250 MB limit.");
+          }
           const mimeType = String(
             req.headers["content-type"] ?? "application/octet-stream",
           ).slice(0, 127);
@@ -827,7 +850,8 @@ export async function startQuantaServer(
             "X-Quanta-Sha256": meta.sha256,
             "Cache-Control": "private, max-age=31536000, immutable",
           });
-          fs.createReadStream(filePath).pipe(res);
+          // Closes the file when the client leaves early, and the response when reading fails.
+          pipeline(fs.createReadStream(filePath), res, () => {});
           return;
         }
 
@@ -1032,17 +1056,31 @@ export async function startQuantaServer(
         sendJson(res, error.status, { error: error.message });
         return;
       }
-      sendJson(res, 400, {
-        error: error instanceof Error ? error.message : "Request failed.",
-      });
+      // Bad JSON or percent-encoding is the caller's mistake; anything else is ours.
+      if (error instanceof SyntaxError || error instanceof URIError) {
+        sendJson(res, 400, { error: "The request could not be read." });
+        return;
+      }
+      console.error(`${req.method} ${pathname} failed:`, error);
+      sendJson(res, 500, { error: "The server could not finish this request." });
     }
   });
 
   // WebSocket server for Entanglement realtime hints (/v1/hints)
   const wss = new WebSocketServer({ noServer: true });
+  const answered = new WeakSet<WebSocket>();
+  const pingTimer = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (!answered.delete(ws)) ws.terminate();
+      else ws.ping();
+    }
+  }, HINT_PING_MS);
+  pingTimer.unref();
+
   httpServer.on("upgrade", (req, socket, head) => {
-    const url = new URL(req.url ?? "/", "http://localhost");
-    if (url.pathname !== "/v1/hints") {
+    socket.on("error", () => socket.destroy());
+    const url = parseUrl(req.url);
+    if (url?.pathname !== "/v1/hints") {
       socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
       socket.destroy();
       return;
@@ -1075,6 +1113,9 @@ export async function startQuantaServer(
         socketsByAccount.set(account, set);
       }
       set.add(ws);
+      answered.add(ws);
+      ws.on("pong", () => answered.add(ws));
+      ws.on("error", () => ws.terminate());
       ws.on("close", () => {
         set?.delete(ws);
         if (set?.size === 0) socketsByAccount.delete(account);
@@ -1097,6 +1138,7 @@ export async function startQuantaServer(
     port: actualPort,
     endpoint: `http://127.0.0.1:${actualPort}`,
     async close() {
+      clearInterval(pingTimer);
       for (const peers of socketsByAccount.values()) {
         for (const ws of peers) ws.terminate();
       }
@@ -1106,6 +1148,14 @@ export async function startQuantaServer(
       store.close();
     },
   };
+}
+
+function parseUrl(raw: string | undefined): URL | null {
+  try {
+    return new URL(raw ?? "/", "http://localhost");
+  } catch {
+    return null;
+  }
 }
 
 class HttpError extends Error {

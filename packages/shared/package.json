@@ -8,6 +8,8 @@
     "./theme": "./src/theme.ts",
     "./composer": "./src/composer.ts",
     "./devices": "./src/devices.ts",
+    "./feed": "./src/feed.ts",
+    "./prism": "./src/prism.ts",
     "./quanta": "./src/quanta.ts",
     "./routing": "./src/routing.ts",
     "./sidebar-dnd": "./src/sidebar-dnd.ts",
