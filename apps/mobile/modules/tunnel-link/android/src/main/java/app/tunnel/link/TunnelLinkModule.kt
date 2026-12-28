@@ -144,6 +144,73 @@ class TunnelLinkModule : Module() {
     }
     AsyncFunction("consumeOutgoing") { ids: List<String> -> val c = appContext.reactContext ?: error("Missing Android context"); LinkStore.consumeOutgoing(c, ids) }
     AsyncFunction("consume") { ids: List<String> -> val c = appContext.reactContext ?: error("Missing Android context"); LinkStore.consume(c, ids) }
+    AsyncFunction("setAppIcon") { iconId: String ->
+      val c = appContext.reactContext ?: error("Missing Android context")
+      val pm = c.packageManager
+      val aliases = mapOf(
+        "quantum" to "app.tunnel.mobile.LauncherQuantum",
+        "faceted" to "app.tunnel.mobile.LauncherFaceted",
+        "refracted" to "app.tunnel.mobile.LauncherRefracted",
+        "core" to "app.tunnel.mobile.LauncherCore",
+      )
+      val activeKey = if (aliases.containsKey(iconId)) iconId else "quantum"
+      for ((key, cls) in aliases) {
+        val state = if (key == activeKey) {
+          android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+        } else {
+          android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+        }
+        pm.setComponentEnabledSetting(
+          android.content.ComponentName(c.packageName, cls),
+          state,
+          android.content.pm.PackageManager.DONT_KILL_APP,
+        )
+      }
+    }
+    AsyncFunction("authenticateBiometric") { reason: String, promise: Promise ->
+      try {
+        val context = appContext.reactContext ?: error("Missing Android context")
+        val activity = appContext.throwingActivity
+        val executor = context.mainExecutor
+        val cancelSignal = android.os.CancellationSignal()
+        val builder = android.hardware.biometrics.BiometricPrompt.Builder(context)
+          .setTitle("Unlock Locked Project")
+          .setSubtitle(reason)
+        if (Build.VERSION.SDK_INT >= 30) {
+          builder.setAllowedAuthenticators(
+            android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_WEAK or
+              android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+          )
+        } else {
+          builder.setNegativeButton("Use passphrase", executor) { _, _ ->
+            promise.resolve(false)
+          }
+        }
+        val prompt = builder.build()
+        activity.runOnUiThread {
+          try {
+            prompt.authenticate(
+              cancelSignal,
+              executor,
+              object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(
+                  result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult?,
+                ) {
+                  promise.resolve(true)
+                }
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                  promise.resolve(false)
+                }
+              },
+            )
+          } catch (_: Exception) {
+            promise.resolve(false)
+          }
+        }
+      } catch (_: Exception) {
+        promise.resolve(false)
+      }
+    }
     AsyncFunction("send") { raw: String, promise: Promise ->
       val service = TunnelService.instance
       if (service == null) promise.reject("OFFLINE", "Desktop is offline. Your draft is safe.", null)

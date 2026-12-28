@@ -107,6 +107,7 @@ mod tests {
             id: "large-stream-123".into(),
             text: "".into(),
             created_at: 1,
+            save_path_alias: None,
             attachments: vec![Attachment {
                 name: "large.bin".into(),
                 mime_type: "application/octet-stream".into(),
@@ -145,6 +146,7 @@ mod tests {
             id: "stream-test-123".into(),
             text: "note".into(),
             created_at: 1,
+            save_path_alias: None,
             attachments: vec![Attachment {
                 name: "file.bin".into(),
                 mime_type: "application/octet-stream".into(),

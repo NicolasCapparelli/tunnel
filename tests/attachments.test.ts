@@ -7,7 +7,7 @@ import {
   open,
   MAX_ATTACHMENT_BYTES,
   ChunkReceiver,
-} from "@tunnel/shared";
+} from "@quanta/shared";
 const file = {
   name: "photo.png",
   mimeType: "image/png",

@@ -1,4 +1,4 @@
-import { validateText } from "@tunnel/shared";
+import { validateText } from "@quanta/shared";
 
 export function appendRecognizedText(
   draft: string,

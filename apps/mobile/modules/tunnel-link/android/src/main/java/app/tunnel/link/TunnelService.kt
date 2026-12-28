@@ -45,7 +45,11 @@ class TunnelService : Service() {
   }
   fun snapshot(): JSONArray {
     val result=JSONArray()
-    sessions.forEach { (id,s) -> result.put(JSONObject().put("serverId",id).put("status",s.status).put("desktopName",s.desktopName).put("error",s.error)) }
+    sessions.forEach { (id,s) ->
+      val pathsJson = JSONArray()
+      s.approvedPaths.forEach { pathsJson.put(it) }
+      result.put(JSONObject().put("serverId",id).put("status",s.status).put("desktopName",s.desktopName).put("approvedPaths",pathsJson).put("error",s.error))
+    }
     failedPeers.values.forEach { result.put(it) }
     return result
   }

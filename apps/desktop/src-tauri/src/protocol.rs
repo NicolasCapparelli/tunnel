@@ -63,6 +63,21 @@ pub struct Quanta {
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_path_alias: Option<String>,
+}
+
+pub fn valid_save_path_alias(alias: &str) -> bool {
+    !alias.is_empty()
+        && alias.len() <= 64
+        && !alias.contains("..")
+        && alias
+            .bytes()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && alias
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +93,8 @@ pub enum Wire {
     Welcome {
         server_id: String,
         desktop_name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        approved_paths: Vec<String>,
     },
     Text {
         quanta: Quanta,
@@ -100,6 +117,9 @@ pub enum Wire {
     Name {
         name: String,
     },
+    Paths {
+        paths: Vec<String>,
+    },
     Ping,
     Pong,
 }
@@ -107,6 +127,9 @@ pub enum Wire {
 pub fn valid_quanta(q: &Quanta) -> bool {
     (!q.text.trim().is_empty() || !q.attachments.is_empty())
         && valid_attachments(&q.attachments)
+        && q.save_path_alias
+            .as_deref()
+            .is_none_or(valid_save_path_alias)
         && q.text.len() <= 65536
         && q.id.len() >= 8
         && q.id.len() <= 64
@@ -214,10 +237,32 @@ mod tests {
             text: "🌀".repeat(16384),
             created_at: 1,
             attachments: vec![],
+            save_path_alias: None,
         };
         assert!(valid_quanta(&q));
         q.text.push('x');
         assert!(!valid_quanta(&q));
+    }
+    #[test]
+    fn validates_save_path_aliases_and_paths_wire() {
+        assert!(valid_save_path_alias("photos"));
+        assert!(valid_save_path_alias("work_docs-2026"));
+        assert!(!valid_save_path_alias(""));
+        assert!(!valid_save_path_alias("../escape"));
+        assert!(!valid_save_path_alias("a/b"));
+        assert!(!valid_save_path_alias(".."));
+        let key = "11".repeat(32);
+        let frame = seal(
+            &Wire::Paths {
+                paths: vec!["photos".into(), "downloads".into()],
+            },
+            &key,
+        )
+        .unwrap();
+        assert!(matches!(
+            open(&frame, &key).unwrap(),
+            Wire::Paths { paths } if paths == vec!["photos", "downloads"]
+        ));
     }
     #[test]
     fn javascript_fixture() {

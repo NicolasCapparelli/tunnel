@@ -67,6 +67,9 @@ export async function main(configFile, action) {
     if (!env.JAVA_HOME && platform === 'win32' && env.ProgramFiles) {
       const studioJava = path.join(env.ProgramFiles, 'Android/Android Studio/jbr');
       if (existsSync(studioJava)) env.JAVA_HOME = studioJava;
+    } else if (!env.JAVA_HOME && platform === 'darwin') {
+      const macStudioJava = '/Applications/Android Studio.app/Contents/jbr/Contents/Home';
+      if (existsSync(macStudioJava)) env.JAVA_HOME = macStudioJava;
     }
     // -d explicitly excludes emulators and network-only transports. It fails if USB selection is ambiguous.
     const serial = run(adb, ['-d', 'get-serialno'], { ...options, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
@@ -93,7 +96,7 @@ export async function main(configFile, action) {
     console.log('Latest standalone app installed and opened. No development server is running.');
     return;
   }
-  if (action !== 'desktop') throw new Error('Use android, ios or desktop.');
+  if (!['desktop', 'windows', 'mac'].includes(action)) throw new Error('Use android, ios, windows, mac or desktop.');
   const target = path.resolve(root, cfg.target);
   env.CARGO_TARGET_DIR = target;
   const exe = path.join(target, 'release', cfg.binary + (platform === 'win32' ? '.exe' : ''));

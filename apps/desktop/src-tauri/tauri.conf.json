@@ -1,9 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Tunnel",
-  "version": "0.1.0",
+  "productName": "Quanta",
+  "version": "0.2.1",
   "identifier": "app.tunnel.desktop",
-  "plugins": { "deep-link": { "desktop": { "schemes": ["tunnel"] } } },
+  "plugins": { "deep-link": { "desktop": { "schemes": ["quanta", "tunnel"] } } },
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1427",
@@ -14,16 +14,16 @@
     "windows": [
       {
         "label": "main",
-        "title": "Tunnel",
-        "width": 1140,
+        "title": "Quanta",
+        "width": 1180,
         "height": 850,
-        "minWidth": 400,
+        "minWidth": 420,
         "minHeight": 620,
-        "backgroundColor": "#e8ece4"
+        "backgroundColor": "#1e2630"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' asset: data:; connect-src ipc: http://ipc.localhost https://*.cloudflareaccess.com https://*.workers.dev wss://*.workers.dev"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' asset: data: blob:; connect-src ipc: http://ipc.localhost http: https: ws: wss:"
     }
   },
   "bundle": {

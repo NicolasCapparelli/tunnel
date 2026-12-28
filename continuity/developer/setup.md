@@ -4,7 +4,7 @@
 
 Verification: The shared launcher checks pass (11 cases). Native compilation and device launches were not rerun.
 
-Use `npm run android`, `npm run ios`, or `npm run desktop` where listed in package.json. Each command builds current local source, installs/registers the result, opens it, and exits. Mobile builds embed their frontend and need no Metro service. Android selects one physical USB device and preserves app data. iOS requires macOS, Xcode, configured signing and a trusted USB iPhone. `IOS_DEVICE_ID` selects among multiple iPhones.
+Use `npm run android`, `npm run windows`, or `npm run mac` (plus `npm run desktop` as an OS-agnostic alias) from the project root (`~/Desktop/projects/quanta`). Each command builds current local source, installs/registers the result, opens it, and exits. Mobile builds (`tools/android.mjs`) embed their frontend and need no Metro service. Android selects one physical USB device and preserves app data (`adb install -r`). Windows/macOS register Start Menu (`Quanta.lnk`) or `~/Applications/Quanta.app` launchers.
 
 Desktop uses the host's native build. It registers a Windows Start menu shortcut, a macOS application wrapper, or a Linux application-menu entry. Shortcuts preserve the app's runtime environment and refer to this checkout's binary. Keep the checkout in place. Only this checkout's prior desktop executable is stopped before rebuilding. Build-only commands, tests, development servers and service commands have separate purposes.
 
@@ -59,9 +59,32 @@ Rebuild both devices for the chunked attachment protocol. The current native And
 
 Pair each desktop independently by QR from Android Linked devices; adding a peer retains existing keys. Select destinations above the phone composer. All selected recipients must confirm for an unchanged draft to clear; retry failed recipients in history. Instant shares queue per selected desktop; Direct Share chooses a specific desktop. Every desktop must be reachable on the same private IPv4 LAN; IP-address discovery is not implemented.
 
-Root desktop commands now use [Node dispatch](../../tools/desktop.mjs), retaining the [Windows helper](../../tools/desktop.ps1). On a Mac with Node/npm, Rust and Xcode command-line tools ([official prerequisites](https://v2.tauri.app/start/prerequisites/)), run `npm ci`, then `npm run desktop` from the repository root. `npm run desktop` builds, registers and opens the standalone app. Windows executable path and Android CLI commands remain unchanged. No distribution bundle is built. Mac compilation, LAN permissions and tray/notification behavior need Mac-side verification.
+Root desktop commands now use [Node dispatch](../../tools/desktop.mjs), retaining the [Windows helper](../../tools/desktop.ps1). On a Mac with Node/npm, Rust and Xcode command-line tools ([official prerequisites](https://v2.tauri.app/start/prerequisites/)), run `npm ci`, then `npm run build:desktop && npm run mac:install` from the repository root (or `npm run mac:install -- --build`). [mac-install.mjs](../../tools/mac-install.mjs) packages the release Mach-O binary (`target/release/tunnel-desktop`), `icon.icns`, and `Info.plist` (including `quanta://` / `tunnel://` URL schemes) into `/Applications/Quanta.app`, ad-hoc signs and registers it with LaunchServices, pins it in the macOS Dock (idempotently), and installs the `/opt/homebrew/bin/quanta` terminal command (`quanta` opens/focuses `Quanta.app` with its Dock icon; `quanta --fg` runs the bundle binary attached to the terminal; `quanta --tray` opens hidden to the menu bar; `open -a Quanta` also works). To publish the latest Android ARM64 APK to the phone via Dispatch, run `npm run dispatch -- --notes "Summary\n- Change 1"` (or pass `--skip-build` if `npm run build:android:apk` already succeeded for the current build). Windows executable path and Android CLI commands remain unchanged. Mac runtime/visual checks remain user-owned.
 
-## Singularity setup guide
+## Self-hosted Quanta server setup (`apps/server`)
+
+Cloudflare Workers and Cloudflare Access were completely removed on 2026-12-26 in favor of a standalone Node 24 + SQLite (`node:sqlite`) server in `apps/server` designed to run on Linux behind Guardian/Tailscale or any reverse proxy.
+
+### Running locally or on your Linux server
+
+```bash
+npm run build:server
+QUANTA_HOST=0.0.0.0 \
+QUANTA_PORT=8787 \
+QUANTA_DATA_DIR=/var/lib/quanta \
+QUANTA_OWNER_PASSWORD="choose-a-strong-passphrase" \
+npm run server
+```
+
+- **Auth options:** Set `QUANTA_OWNER_PASSWORD` (devices sign in from **Settings → Personal Server & Sync** using Password and receive a per-device bearer token stored in `<app_data_dir>/quanta-auth.json` mode `0600` on macOS/Linux, Windows Credential Manager, or Android SecureStore), or set `QUANTA_OWNER_TOKEN` for a static token. If neither is set on first run, a random bootstrap token is generated and written to `<QUANTA_DATA_DIR>/bootstrap-token.txt` (mode `0600`).
+- **Admin dashboard:** Open **`https://quanta-serve.tailac18c5.ts.net/`** (or `http://127.0.0.1:8787/` locally) in any Guardian-approved device's browser for the `curtain-serve`-style dashboard (Overview KPIs, 24h traffic, Sync & Commits, Blobs, Activity log, Devices & Tokens).
+- **Docker / systemd:** See [Dockerfile](../../apps/server/Dockerfile) and [quanta-server.service](../../apps/server/quanta-server.service).
+- **Guardian / Tailscale (deployed on `xiphos` 2026-12-26):**
+  - App install: `/home/chaos/.local/share/quanta-serve/{app,data,server.env,guardian.json}` supervised by user systemd service `quanta-serve.service` bound strictly to `127.0.0.1:8787`.
+  - Registered with Guardian (`guardian register ~/.local/share/quanta-serve/guardian.json`) as **`quanta-serve`**, exposed over Tailscale HTTPS at **`https://quanta-serve.tailac18c5.ts.net`** (default policy: `denied until approved`; granted to `dagger`, `pixel-11-pro-xl`, and `rapier`).
+  - Connect clients in **Settings → Personal Server** with Server URL `https://quanta-serve.tailac18c5.ts.net` using either the bootstrap bearer token in `/home/chaos/.local/share/quanta-serve/data/bootstrap-token.txt` on `xiphos` (mode `0600`) or by adding `QUANTA_OWNER_PASSWORD=...` to `/home/chaos/.local/share/quanta-serve/server.env` and running `systemctl --user restart quanta-serve.service`.
+
+## Singularity setup guide (historical — superseded by self-hosted `apps/server`)
 
 Singularity stores text quanta and organized spaces in local SQLite, then syncs through Entanglement realtime mode to a Cloudflare Worker with a SQLite Durable Object. Devices sign in separately with the same identity. Spaces organize that identity's devices; external account invitations and attachment storage are not implemented.
 

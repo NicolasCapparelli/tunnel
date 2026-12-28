@@ -44,3 +44,5 @@ Review destination roles and obsolete active reading instructions, not only link
 ## Tunnel testing and scope
 
 Leave manual and visual application testing to the user unless explicitly authorized. Automated unit tests, typechecks and compilation checks are allowed. Documentation link/source routing review is not runtime testing. Do not launch an emulator, interactively exercise apps or inspect screenshots by default. Shared Aurora core/contract is required; Windows and Android lead; local multiple-desktop routing including Mac was authorized 2026-10-10, with Mac compilation/runtime pending on a Mac. iOS/remote auth remain future scope; image/file quanta are supported.
+
+After every major turn that changes the app, deliver the latest builds before ending the turn: dispatch the latest Android release APK via `npm run dispatch -- --notes "..."` (bumping `version`/`versionCode` when meaningful; never dispatching a failed/stale APK) and, on macOS, rebuild the desktop release and update `/Applications/Quanta.app` + the `quanta` CLI via `npm run build:desktop && npm run mac:install` without interactively launching the app unless authorized.

@@ -8,7 +8,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   type Attachment,
   type Quanta,
-} from "@tunnel/shared";
+} from "@quanta/shared";
 const root = FS.documentDirectory + "quanta/";
 export async function discardImportedFile(file: Attachment) {
   if (file.uri?.startsWith(root))

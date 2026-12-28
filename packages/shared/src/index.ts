@@ -22,6 +22,14 @@ export interface Quanta {
   text: string;
   createdAt: number;
   attachments?: Attachment[];
+  savePathAlias?: string;
+}
+export function validSavePathAlias(alias: string): boolean {
+  return (
+    typeof alias === "string" &&
+    /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(alias) &&
+    !alias.includes("..")
+  );
 }
 export interface Transfer extends Quanta {
   serverId?: string;
@@ -41,16 +49,23 @@ export interface Pairing {
 export interface Credentials extends Pairing {
   deviceId: string;
   deviceName: string;
+  approvedPaths?: string[];
 }
 export type WireMessage =
   | { type: "hello"; deviceId: string; deviceName: string; token: string }
-  | { type: "welcome"; serverId: string; desktopName: string }
+  | {
+      type: "welcome";
+      serverId: string;
+      desktopName: string;
+      approvedPaths?: string[];
+    }
   | { type: "text"; quanta: Quanta }
   | { type: "begin"; quanta: Quanta }
   | { type: "chunk"; id: string; index: number; offset: number; data: string }
   | { type: "end"; id: string }
   | { type: "ack"; id: string }
   | { type: "name"; name: string }
+  | { type: "paths"; paths: string[] }
   | { type: "ping" | "pong" };
 export function validateText(text: string) {
   if (!text.trim()) throw new Error("Add a little context first.");
@@ -101,6 +116,11 @@ export function validateQuanta(q: Quanta, requireData = false) {
   validateAttachments(q.attachments, requireData);
   if (!q.text.trim() && !q.attachments?.length)
     throw new Error("Add text or an attachment first.");
+  if (
+    q.savePathAlias !== undefined &&
+    !validSavePathAlias(q.savePathAlias)
+  )
+    throw new Error("Invalid save path alias.");
   if (
     !/^[a-zA-Z0-9-]{8,64}$/.test(q.id) ||
     !Number.isSafeInteger(q.createdAt) ||
@@ -195,6 +215,7 @@ export function open(frame: string, key: string): WireMessage {
       "end",
       "ack",
       "name",
+      "paths",
       "ping",
       "pong",
     ].includes(message.type)
@@ -304,6 +325,7 @@ export class TunnelClient {
       onReceive: (q: Quanta) => Promise<void>;
       onError?: (message: string) => void;
       onPeerName?: (name: string) => void;
+      onApprovedPaths?: (paths: string[]) => void;
     },
   ) {}
   start() {
@@ -365,6 +387,10 @@ export class TunnelClient {
             this.attempts = 0;
             this.setStatus("connected");
             this.options.onPeerName?.(message.desktopName);
+            if (Array.isArray(message.approvedPaths))
+              this.options.onApprovedPaths?.(
+                message.approvedPaths.filter(validSavePathAlias),
+              );
             this.heartbeat = setInterval(() => {
               if (Date.now() - this.lastSeen > 25000) socket.close();
               else this.transmit({ type: "ping" });
@@ -392,6 +418,12 @@ export class TunnelClient {
             if (!message.name.trim() || utf8ToBytes(message.name).length > 80)
               throw new Error("Invalid device name");
             this.options.onPeerName?.(message.name);
+          } else if (message.type === "paths") {
+            if (!Array.isArray(message.paths))
+              throw new Error("Invalid approved paths");
+            this.options.onApprovedPaths?.(
+              message.paths.filter(validSavePathAlias),
+            );
           } else if (message.type === "ack") {
             const p = this.awaiting.get(message.id);
             if (p) {

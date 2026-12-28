@@ -16,6 +16,24 @@ import expo.modules.kotlin.Promise
 class PeerSession(private val service: TunnelService, initial: JSONObject) {
   val serverId = initial.getString("serverId")
   val desktopName: String get() = config?.optString("desktopName") ?: "Desktop"
+  @Volatile var approvedPaths: List<String> = readPaths(initial.optJSONArray("approvedPaths"))
+  private fun readPaths(arr: org.json.JSONArray?): List<String> {
+    if (arr == null) return emptyList()
+    val out = mutableListOf<String>()
+    for (i in 0 until arr.length()) {
+      val s = arr.optString(i, "").trim()
+      if (s.matches(Regex("""^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$""")) && !s.contains("..")) out.add(s)
+    }
+    return out
+  }
+  private fun updateApprovedPaths(arr: org.json.JSONArray?) {
+    val list = readPaths(arr)
+    approvedPaths = list
+    val json = org.json.JSONArray()
+    list.forEach { json.put(it) }
+    config?.put("approvedPaths", json)
+    config?.let { LinkStore.saveConfig(service, it.toString()) }
+  }
   private fun <T> getSystemService(type: Class<T>): T = service.getSystemService(type)
   private fun notice(channel: String, title: String, text: String) = service.notice(channel,title,text)
   @Volatile var status = "offline"
@@ -62,7 +80,9 @@ class PeerSession(private val service: TunnelService, initial: JSONObject) {
           val message = open(text)
           if (status != "connected") {
             require(message.getString("type") == "welcome" && message.getString("serverId") == c.getString("serverId")) { "Desktop identity mismatch" }
-            updatePeer(message.getString("desktopName")); status = "connected"; attempts = 0; error = null; changed(); drainShares()
+            updatePeer(message.getString("desktopName"))
+            if (message.has("approvedPaths")) updateApprovedPaths(message.optJSONArray("approvedPaths"))
+            status = "connected"; attempts = 0; error = null; changed(); drainShares()
           } else when (message.getString("type")) {
             "text" -> {
               val q = message.getJSONObject("quanta").put("serverId", serverId).put("peer", config!!.getString("desktopName")); LinkFiles.validate(q, true)
@@ -83,6 +103,7 @@ class PeerSession(private val service: TunnelService, initial: JSONObject) {
             "ping" -> transmit(JSONObject().put("type", "pong"))
             "pong" -> Unit
             "name" -> { updatePeer(message.getString("name")); changed() }
+            "paths" -> { updateApprovedPaths(message.optJSONArray("paths")); changed() }
             else -> error("Unexpected message")
           }
         } catch (e: Exception) { error = e.message; disconnected(version) }

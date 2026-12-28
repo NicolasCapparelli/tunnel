@@ -1,26 +1,27 @@
 {
   "expo": {
-    "name": "Tunnel",
-    "slug": "tunnel",
-    "version": "0.1.0",
-    "scheme": "tunnel",
+    "name": "Quanta",
+    "slug": "quanta",
+    "version": "0.2.1",
+    "scheme": "quanta",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
     "icon": "../desktop/src-tauri/icons/icon.png",
     "android": {
       "package": "app.tunnel.mobile",
+      "versionCode": 2,
       "permissions": [
         "CAMERA"
       ],
       "adaptiveIcon": {
         "foregroundImage": "../desktop/src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher_foreground.png",
-        "backgroundColor": "#e4ebef"
+        "backgroundColor": "#18232e"
       }
     },
     "ios": {
       "bundleIdentifier": "app.tunnel.mobile",
       "infoPlist": {
-        "NSLocalNetworkUsageDescription": "Tunnel sends text and files directly to your linked desktop on your local network.",
+        "NSLocalNetworkUsageDescription": "Quanta Tunnel sends text and files directly to your linked desktop on your local network.",
         "NSAppTransportSecurity": {
           "NSAllowsLocalNetworking": true
         }
@@ -28,10 +29,11 @@
     },
     "plugins": [
       "./plugins/with-tunnel.cjs",
+      "./plugins/with-quanta-widget.cjs",
       [
         "expo-camera",
         {
-          "cameraPermission": "Allow Tunnel to take photos, recognize text, and scan pairing codes.",
+          "cameraPermission": "Allow Quanta to take photos, recognize text, and scan pairing codes.",
           "recordAudioAndroid": false
         }
       ],

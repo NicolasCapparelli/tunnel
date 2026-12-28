@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>quanta-serve</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <img src="/icon.svg" alt="" width="28" height="28">
+      <div><strong>quanta-serve</strong><span class="muted">Entanglement + Blobs</span></div>
+    </div>
+    <nav aria-label="Pages">
+      <div class="nav-group">
+        <div class="nav-group-label">Monitoring</div>
+        <a href="#overview" data-page="overview" class="on"><span class="ico">◎</span>Overview</a>
+        <a href="#activity" data-page="activity"><span class="ico">↻</span>Activity</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-label">Storage</div>
+        <a href="#sync" data-page="sync"><span class="ico">▤</span>Sync &amp; Commits</a>
+        <a href="#blobs" data-page="blobs"><span class="ico">▣</span>Blobs</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-label">Access</div>
+        <a href="#tokens" data-page="tokens"><span class="ico">⚿</span>Devices &amp; Tokens</a>
+      </div>
+    </nav>
+    <div class="side-foot">
+      <div class="state-pill"><span class="dot"></span><span id="live-status">Running</span></div>
+      <div class="muted" id="uptime">Uptime: –</div>
+      <button type="button" class="btn" id="refresh-btn">Refresh</button>
+    </div>
+  </aside>
+
+  <main>
+    <section class="page" id="page-overview">
+      <header class="page-head">
+        <div>
+          <h1>Overview</h1>
+          <p class="muted">Quanta server health, Entanglement realtime sync, and blob storage.</p>
+        </div>
+        <div class="seg" id="range">
+          <button type="button" data-hours="1">1 h</button>
+          <button type="button" data-hours="24" class="on">24 h</button>
+          <button type="button" data-hours="168">7 d</button>
+          <button type="button" data-hours="720">30 d</button>
+        </div>
+      </header>
+      <div class="kpis">
+        <div class="kpi"><span class="kpi-label">API Requests</span><span class="kpi-value" id="k-req">–</span><span class="kpi-sub" id="k-req-sub">–</span></div>
+        <div class="kpi"><span class="kpi-label">Error Rate</span><span class="kpi-value" id="k-err">–</span><span class="kpi-sub" id="k-err-sub">–</span></div>
+        <div class="kpi"><span class="kpi-label">Latency p50 / p95</span><span class="kpi-value" id="k-lat">–</span><span class="kpi-sub" id="k-lat-sub">–</span></div>
+        <div class="kpi"><span class="kpi-label">Sync Head &amp; Blobs</span><span class="kpi-value" id="k-rev">–</span><span class="kpi-sub" id="k-blobs-sub">–</span></div>
+      </div>
+      <div class="grid-main">
+        <div class="card">
+          <div class="card-head"><h2>Traffic</h2><span class="small muted">Requests per bucket</span></div>
+          <div id="chart" class="chart"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Sync Engine</h2></div>
+          <dl class="kv" id="sync-kv"></dl>
+        </div>
+      </div>
+    </section>
+
+    <section class="page" id="page-activity" hidden>
+      <header class="page-head">
+        <div><h1>Activity</h1><p class="muted">Recent /v1 sync and blob requests.</p></div>
+      </header>
+      <div class="card">
+        <table>
+          <thead><tr><th>Time</th><th>Method</th><th>Path</th><th>Status</th><th>Latency</th><th>Account</th></tr></thead>
+          <tbody id="activity-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="page" id="page-sync" hidden>
+      <header class="page-head">
+        <div><h1>Sync &amp; Commits</h1><p class="muted">Entanglement commit history and state digests.</p></div>
+      </header>
+      <div class="card">
+        <table>
+          <thead><tr><th>Rev</th><th>Account</th><th>Device</th><th>Changes</th><th>Digest</th><th>Committed</th></tr></thead>
+          <tbody id="commits-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="page" id="page-blobs" hidden>
+      <header class="page-head">
+        <div><h1>Attachment Blobs</h1><p class="muted">SHA-256 verified files stored on disk.</p></div>
+      </header>
+      <div class="card">
+        <table>
+          <thead><tr><th>Blob ID</th><th>Account</th><th>MIME</th><th>Size</th><th>SHA-256</th><th>Stored</th></tr></thead>
+          <tbody id="blobs-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="page" id="page-tokens" hidden>
+      <header class="page-head">
+        <div><h1>Devices &amp; Tokens</h1><p class="muted">Active device bearer tokens (hashes stored only).</p></div>
+      </header>
+      <div class="card">
+        <table>
+          <thead><tr><th>Account</th><th>Device Label</th><th>Created</th><th>Last Used</th></tr></thead>
+          <tbody id="tokens-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

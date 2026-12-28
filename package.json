@@ -1,6 +1,6 @@
 {
-  "name": "tunnel",
-  "version": "0.1.0",
+  "name": "quanta",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "workspaces": [
@@ -8,17 +8,24 @@
     "packages/*"
   ],
   "scripts": {
-    "dev": "npm run dev -w @tunnel/desktop",
+    "dev": "npm run dev -w @quanta/desktop",
     "desktop": "node tools/platform-command.mjs desktop",
-    "mobile": "npm run start -w @tunnel/mobile",
+    "windows": "node tools/platform-command.mjs windows",
+    "mac": "node tools/platform-command.mjs mac",
+    "mobile": "npm run start -w @quanta/mobile",
     "android": "node tools/platform-command.mjs android",
+    "server": "npm run start -w @quanta/server",
+    "server:dev": "npm run dev -w @quanta/server",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "vitest run",
     "test:ui": "playwright test",
     "build:desktop": "node tools/desktop.mjs build",
-    "build:web": "npm run build -w @tunnel/desktop",
-    "build:android:apk": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/android.ps1 apk",
-    "build:android:bundle": "npm run bundle:android -w @tunnel/mobile",
+    "build:web": "npm run build -w @quanta/desktop",
+    "build:server": "npm run build -w @quanta/server",
+    "build:android:apk": "node tools/android.mjs",
+    "build:android:bundle": "npm run bundle:android -w @quanta/mobile",
+    "mac:install": "node tools/mac-install.mjs",
+    "dispatch": "node tools/dispatch.mjs",
     "test:rust": "node tools/desktop.mjs test"
   },
   "devDependencies": {

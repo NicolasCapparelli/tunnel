@@ -22,11 +22,13 @@ pub fn show_history(app: &tauri::AppHandle) {
     }
     let _ = app.emit("tunnel-history", ());
 }
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.show();
+                let _ = w.unminimize();
                 let _ = w.set_focus();
             }
         }))
@@ -45,14 +47,15 @@ fn main() {
                     if event.state() == ShortcutState::Pressed {
                         if let Some(w) = app.get_webview_window("main") {
                             let _ = w.show();
+                            let _ = w.unminimize();
                             let _ = w.set_focus();
                         }
+                        let _ = app.emit("quanta-quick-capture", ());
                     }
                 })
                 .build(),
         )
         .setup(|app| {
-            // Standalone builds have no installer to register their callback scheme.
             #[cfg(any(windows, target_os = "linux"))]
             app.deep_link().register_all()?;
             let state = TunnelState::load(app.handle())?;
@@ -64,13 +67,13 @@ fn main() {
                     let _ = handle.emit("tunnel-changed", ());
                 }
             });
-            let open = MenuItem::with_id(app, "open", "Open Tunnel", true, None::<&str>)?;
+            let open = MenuItem::with_id(app, "open", "Open Quanta", true, None::<&str>)?;
             let history =
-                MenuItem::with_id(app, "history", "Transfer history", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit Tunnel", true, None::<&str>)?;
+                MenuItem::with_id(app, "history", "Tunnel history", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit Quanta", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &history, &quit])?;
-            TrayIconBuilder::new()
-                .tooltip("Tunnel · your private passage")
+            TrayIconBuilder::with_id("quanta-tray")
+                .tooltip("Quanta · Prism & Tunnel")
                 .icon(app.default_window_icon().ok_or("Missing app icon")?.clone())
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -132,179 +135,328 @@ fn main() {
             clear_history,
             preferences,
             rename_device,
-            get_singularity_secret,
-            set_singularity_secret,
-            clear_singularity_secret,
-            load_singularity_db, save_singularity_db, singularity_auth_request, singularity_sync_request
+            pick_approved_folder,
+            set_approved_paths,
+            read_draft_bytes,
+            save_quanta_blob_file,
+            write_quanta_cache_blob,
+            read_quanta_cache_blob,
+            get_quanta_secret,
+            set_quanta_secret,
+            clear_quanta_secret,
+            load_quanta_db,
+            save_quanta_db,
+            set_app_icon,
+            authenticate_biometric,
+            save_export_file,
+            pick_backup_file,
+            write_approved_path_file
         ])
-        .run(tauri::generate_context!())
-        .expect("Tunnel failed to start");
+        .build(tauri::generate_context!())
+        .expect("Quanta failed to build")
+        .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } = event
+            {
+                if !has_visible_windows {
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.show();
+                        let _ = w.unminimize();
+                        let _ = w.set_focus();
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
+}
+
+fn auth_file_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("quanta-auth.json"))
 }
 
 #[tauri::command]
-fn get_singularity_secret() -> Result<Option<String>, String> {
-    let entry = keyring::Entry::new("Tunnel", "singularity").map_err(|e| e.to_string())?;
-    match entry.get_password() {
-        Ok(value) => Ok(Some(value)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(error.to_string()),
+async fn set_app_icon(app: tauri::AppHandle, icon_id: String) -> Result<(), String> {
+    let bytes: &'static [u8] = match icon_id.as_str() {
+        "faceted" => include_bytes!("../icons/variant-faceted.png"),
+        "refracted" => include_bytes!("../icons/variant-refracted.png"),
+        "core" => include_bytes!("../icons/variant-core.png"),
+        _ => include_bytes!("../icons/variant-quantum.png"),
+    };
+    let rgba = image::load_from_memory(bytes)
+        .map_err(|e| e.to_string())?
+        .to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let image = tauri::image::Image::new_owned(rgba.into_raw(), w, h);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_icon(image.clone());
+    }
+    if let Some(tray) = app.tray_by_id("quanta-tray") {
+        let _ = tray.set_icon(Some(image));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn authenticate_biometric(reason: String) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = reason.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            r#"import Foundation
+import LocalAuthentication
+let ctx = LAContext()
+var err: NSError?
+if ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) {{
+    let sem = DispatchSemaphore(value: 0)
+    var ok = false
+    ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "{prompt}") {{ success, _ in
+        ok = success
+        sem.signal()
+    }}
+    _ = sem.wait(timeout: .now() + 60)
+    exit(ok ? 0 : 1)
+}}
+exit(2)
+"#
+        );
+        let status = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("/usr/bin/swift")
+                .args(["-e", &script])
+                .status()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        return match status {
+            Ok(s) => Ok(s.success()),
+            Err(_) => Ok(false),
+        };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = reason;
+        Ok(false)
     }
 }
 
 #[tauri::command]
-fn set_singularity_secret(value: String) -> Result<(), String> {
-    keyring::Entry::new("Tunnel", "singularity").map_err(|e| e.to_string())?.set_password(&value).map_err(|e| e.to_string())
+async fn save_export_file(name: String, bytes: Vec<u8>) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let clean = name.replace(['/', '\\', '\0'], "_");
+        let Some(dest) = rfd::FileDialog::new().set_file_name(&clean).save_file() else {
+            return Ok(None);
+        };
+        std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+        Ok(Some(dest.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn clear_singularity_secret() -> Result<(), String> {
-    let entry = keyring::Entry::new("Tunnel", "singularity").map_err(|e| e.to_string())?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
+async fn pick_backup_file() -> Result<Option<Vec<u8>>, String> {
+    tokio::task::spawn_blocking(move || {
+        let Some(src) = rfd::FileDialog::new()
+            .add_filter("Quanta Backup", &["json", "zip"])
+            .pick_file()
+        else {
+            return Ok(None);
+        };
+        let data = std::fs::read(&src).map_err(|e| e.to_string())?;
+        Ok(Some(data))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn singularity_db_path(app: &tauri::AppHandle, account_key: &str) -> Result<std::path::PathBuf, String> {
+async fn write_approved_path_file(
+    state: tauri::State<'_, TunnelState>,
+    alias: String,
+    name: String,
+    bytes: Vec<u8>,
+) -> Result<Option<String>, String> {
+    let dir_str = {
+        let inner = state.inner.lock().await;
+        inner.approved_path_for(&alias)
+    };
+    let Some(dir) = dir_str else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || {
+        let folder = std::path::PathBuf::from(&dir);
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let base_name = std::path::Path::new(&name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("quanta-file");
+        let stem = std::path::Path::new(base_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("quanta-file");
+        let ext = std::path::Path::new(base_name)
+            .extension()
+            .and_then(|s| s.to_str());
+        for i in 0..1000u32 {
+            let candidate_name = if i == 0 {
+                base_name.to_string()
+            } else if let Some(e) = ext {
+                format!("{stem} ({i}).{e}")
+            } else {
+                format!("{stem} ({i})")
+            };
+            let dest = folder.join(candidate_name);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+            {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    f.write_all(&bytes).map_err(|e| e.to_string())?;
+                    return Ok(Some(dest.to_string_lossy().to_string()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("Could not allocate unique filename in approved folder.".into())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_quanta_secret(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let path = auth_file_path(&app)?;
+    tokio::task::spawn_blocking(move || {
+        // Unsigned local macOS builds rotate CDHash on rebuild, breaking Keychain ACLs;
+        // store auth in an owner-only (0600) app-data file alongside tunnel.json.
+        match std::fs::read_to_string(&path) {
+            Ok(value) if !value.trim().is_empty() => return Ok(Some(value)),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        #[cfg(windows)]
+        {
+            let entry = keyring::Entry::new("Quanta", "server-auth").map_err(|e| e.to_string())?;
+            match entry.get_password() {
+                Ok(value) => return Ok(Some(value)),
+                Err(keyring::Error::NoEntry) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_quanta_secret(app: tauri::AppHandle, value: String) -> Result<(), String> {
+    let path = auth_file_path(&app)?;
+    tokio::task::spawn_blocking(move || {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&path, &value).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(windows)]
+        {
+            let _ = keyring::Entry::new("Quanta", "server-auth")
+                .and_then(|entry| entry.set_password(&value));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_quanta_secret(app: tauri::AppHandle) -> Result<(), String> {
+    let path = auth_file_path(&app)?;
+    tokio::task::spawn_blocking(move || {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(entry) = keyring::Entry::new("Quanta", "server-auth") {
+                let _ = entry.delete_credential();
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn quanta_db_path(app: &tauri::AppHandle, account_key: &str) -> Result<std::path::PathBuf, String> {
     if account_key.len() != 64 || !account_key.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("Invalid Singularity account key.".into());
+        return Err("Invalid Quanta account key.".into());
     }
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    Ok(dir.join(format!("singularity-{account_key}.sqlite")))
+    Ok(dir.join(format!("quanta-{account_key}.sqlite")))
 }
 
 #[tauri::command]
-fn load_singularity_db(app: tauri::AppHandle, account_key: String) -> Result<Option<Vec<u8>>, String> {
-    let target = singularity_db_path(&app, &account_key)?;
-    match std::fs::read(&target) {
+async fn load_quanta_db(
+    app: tauri::AppHandle,
+    account_key: String,
+) -> Result<Option<Vec<u8>>, String> {
+    let target = quanta_db_path(&app, &account_key)?;
+    tokio::task::spawn_blocking(move || match std::fs::read(&target) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // A crash between the two save renames can leave only the backup.
             match std::fs::read(target.with_extension("sqlite.bak")) {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(error.to_string()),
             }
-        },
+        }
         Err(error) => Err(error.to_string()),
-    }
-}
-
-#[tauri::command]
-fn save_singularity_db(app: tauri::AppHandle, account_key: String, bytes: Vec<u8>) -> Result<(), String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let target = singularity_db_path(&app, &account_key)?;
-    let temp = dir.join(format!("singularity-{account_key}.sqlite.tmp"));
-    std::fs::write(&temp, bytes).map_err(|e| e.to_string())?;
-    let backup = dir.join(format!("singularity-{account_key}.sqlite.bak"));
-    if target.exists() {
-        let _ = std::fs::remove_file(&backup);
-        std::fs::rename(&target, &backup).map_err(|e| e.to_string())?;
-    }
-    if let Err(error) = std::fs::rename(&temp, &target) {
-        if backup.exists() { let _ = std::fs::rename(&backup, &target); }
-        return Err(error.to_string());
-    }
-    let _ = std::fs::remove_file(backup);
-    Ok(())
-}
-
-
-#[derive(serde::Serialize)]
-struct SingularityAuthResponse { status: u16, body: String }
-
-// OAuth and sync use native HTTPS with separate route allowlists.
-// Never forward Origin, cookies, or credentials across redirects.
-#[tauri::command]
-async fn singularity_auth_request(
-    url: String, method: String, body: Option<String>,
-    authorization: Option<String>, content_type: Option<String>,
-) -> Result<SingularityAuthResponse, String> {
-    let target = reqwest::Url::parse(&url).map_err(|_| "Invalid OAuth URL")?;
-    let host = target.host_str().unwrap_or("");
-    let allowed = target.scheme() == "https" && target.port_or_known_default() == Some(443)
-        && target.username().is_empty() && target.password().is_none()
-        && target.query().is_none() && target.fragment().is_none()
-        && ((host.ends_with(".cloudflareaccess.com") && method == "POST"
-            && matches!(target.path(), "/cdn-cgi/access/oauth/registration" | "/cdn-cgi/access/oauth/token" | "/cdn-cgi/access/oauth/revoke"))
-            || (host.ends_with(".workers.dev") && method == "GET"
-                && matches!(target.path(), "/.well-known/oauth-authorization-server" | "/v1/account")));
-    if !allowed || body.as_ref().is_some_and(|b| b.len() > 65536) {
-        return Err("OAuth request is outside the allowed scope.".into());
-    }
-    singularity_http_request(target, method, body, authorization, content_type, 1048576).await
-}
-
-fn allowed_sync_request(target: &reqwest::Url, method: &str) -> bool {
-    if target.scheme() != "https" || target.port_or_known_default() != Some(443)
-        || !target.host_str().unwrap_or("").ends_with(".workers.dev")
-        || !target.username().is_empty() || target.password().is_some() || target.fragment().is_some() {
-        return false;
-    }
-    let route = matches!((method, target.path()),
-        ("GET", "/v1/head" | "/v1/commits" | "/v1/checkpoint" | "/v1/restore-points")
-        | ("POST", "/v1/submit" | "/v1/checkpoint" | "/v1/restore-points" | "/v1/compact" | "/v1/hint-ticket")
-        | ("DELETE", "/v1/restore-points"));
-    route && target.query_pairs().all(|(key, value)| {
-        method == "GET" && value.parse::<u64>().is_ok() && match target.path() {
-            "/v1/commits" => matches!(key.as_ref(), "after" | "upTo" | "limit"),
-            "/v1/checkpoint" => key == "atOrBefore",
-            _ => false,
-        }
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn singularity_sync_request(
-    url: String, method: String, body: Option<String>,
-    authorization: Option<String>, content_type: Option<String>,
-) -> Result<SingularityAuthResponse, String> {
-    let target = reqwest::Url::parse(&url).map_err(|_| "Invalid sync URL")?;
-    if !allowed_sync_request(&target, &method) || body.as_ref().is_some_and(|b| b.len() > 8388608) {
-        return Err("Sync request is outside the allowed scope.".into());
-    }
-    singularity_http_request(target, method, body, authorization, content_type, 8388608).await
-}
-
-async fn singularity_http_request(
-    target: reqwest::Url, method: String, body: Option<String>,
-    authorization: Option<String>, content_type: Option<String>, response_limit: usize,
-) -> Result<SingularityAuthResponse, String> {
-    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
-    let verb = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| "Invalid HTTP method")?;
-    let mut request = client.request(verb, target);
-    if let Some(value) = authorization { request = request.header("Authorization", value); }
-    if let Some(value) = content_type { request = request.header("Content-Type", value); }
-    if let Some(value) = body { request = request.body(value); }
-    let mut response = request.send().await.map_err(|e| e.without_url().to_string())?;
-    let status = response.status().as_u16();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url().to_string())? {
-        if bytes.len() + chunk.len() > response_limit { return Err("Singularity response is too large.".into()); }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(SingularityAuthResponse { status, body: String::from_utf8(bytes).map_err(|_| "Invalid OAuth response")? })
-}
-
-#[cfg(test)]
-mod singularity_transport_tests {
-    use super::allowed_sync_request;
-    #[test]
-    fn permits_only_sync_routes_and_numeric_history_queries() {
-        for (method, path) in [("GET", "/v1/head"), ("GET", "/v1/commits?after=0&upTo=12&limit=200"),
-            ("GET", "/v1/checkpoint?atOrBefore=12"), ("POST", "/v1/submit"),
-            ("POST", "/v1/hint-ticket"), ("DELETE", "/v1/restore-points")] {
-            assert!(allowed_sync_request(&format!("https://example.workers.dev{path}").parse().unwrap(), method));
+async fn save_quanta_db(
+    app: tauri::AppHandle,
+    account_key: String,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let target = quanta_db_path(&app, &account_key)?;
+    let temp = dir.join(format!("quanta-{account_key}.sqlite.tmp"));
+    let backup = dir.join(format!("quanta-{account_key}.sqlite.bak"));
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(&temp, bytes).map_err(|e| e.to_string())?;
+        if target.exists() {
+            let _ = std::fs::remove_file(&backup);
+            std::fs::rename(&target, &backup).map_err(|e| e.to_string())?;
         }
-        for url in ["http://example.workers.dev/v1/head", "https://example.com/v1/head",
-            "https://example.workers.dev:444/v1/head", "https://user@example.workers.dev/v1/head",
-            "https://example.workers.dev/v1/head#secret", "https://example.workers.dev/oauth/callback",
-            "https://example.workers.dev/v1/commits?token=secret", "https://example.workers.dev/v1/commits?after=-1"] {
-            assert!(!allowed_sync_request(&url.parse().unwrap(), "GET"));
+        if let Err(error) = std::fs::rename(&temp, &target) {
+            if backup.exists() {
+                let _ = std::fs::rename(&backup, &target);
+            }
+            return Err(error.to_string());
         }
-        assert!(!allowed_sync_request(&"https://example.workers.dev/v1/head".parse().unwrap(), "POST"));
-    }
+        let _ = std::fs::remove_file(backup);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

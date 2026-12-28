@@ -10,9 +10,9 @@ import {
   MAX_HISTORY,
   validateAttachments,
   type Attachment,
-} from "@tunnel/shared";
-import { restoreDesktops, destinationIds } from "@tunnel/shared/devices";
-import { restoreTheme } from "@tunnel/shared/theme";
+} from "@quanta/shared";
+import { restoreDesktops, destinationIds } from "@quanta/shared/devices";
+import { restoreTheme } from "@quanta/shared/theme";
 let queue = Promise.resolve();
 export function saveLocal(key: string, value: unknown) {
   const write = queue

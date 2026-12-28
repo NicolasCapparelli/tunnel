@@ -15,7 +15,7 @@ import {
   InstrumentSerif_400Regular,
   InstrumentSerif_400Regular_Italic,
 } from "@expo-google-fonts/instrument-serif";
-import { contract, themes, themeSelection } from "@tunnel/shared/theme";
+import { contract, themes, themeSelection } from "@quanta/shared/theme";
 import { load, type BootState } from "./src/storage";
 import TunnelApp from "./src/TunnelApp";
 

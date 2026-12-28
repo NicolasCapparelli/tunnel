@@ -28,8 +28,8 @@ if ($Action -eq 'apk') {
   } finally { Pop-Location }
   Write-Host 'Standalone ARM64 APK: apps/mobile/android/app/build/outputs/apk/release/app-release.apk'
 } elseif ($Action -eq 'build') {
-  npm.cmd run android -w @tunnel/mobile -- --variant release --no-bundler
+  npm.cmd run android -w @quanta/mobile -- --variant release --no-bundler
 } else {
-  npm.cmd run android -w @tunnel/mobile
+  npm.cmd run android -w @quanta/mobile
 }
 exit $LASTEXITCODE

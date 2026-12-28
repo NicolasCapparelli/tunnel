@@ -8,7 +8,7 @@ import {
   type ConnectionStatus,
   type Transfer,
   type Attachment,
-} from "@tunnel/shared";
+} from "@quanta/shared";
 
 type Options = ConstructorParameters<typeof TunnelClient>[0];
 type NativeSnapshot = {
@@ -16,6 +16,7 @@ type NativeSnapshot = {
     serverId: string;
     status: ConnectionStatus;
     desktopName?: string;
+    approvedPaths?: string[];
     error?: string;
   }[];
   inbox: (Quanta & { serverId?: string; peer?: string })[];
@@ -36,6 +37,8 @@ type NativeModule = {
   releaseFiles(uris: string[]): Promise<void>;
   consumeOutgoing(ids: string[]): Promise<void>;
   consume(ids: string[]): Promise<void>;
+  setAppIcon(iconId: string): Promise<void>;
+  authenticateBiometric(reason: string): Promise<boolean>;
   addListener(event: string, callback: () => void): { remove(): void };
 };
 const native =
@@ -99,6 +102,17 @@ export async function releaseNativeFiles(uris: string[]) {
 export async function setShareSettings(settings: ShareSettings) {
   await native?.setShareSettings(JSON.stringify(settings));
 }
+export async function setNativeAppIcon(iconId: string) {
+  await native?.setAppIcon(iconId);
+}
+export async function authenticateBiometric(reason: string): Promise<boolean> {
+  if (!native?.authenticateBiometric) return false;
+  try {
+    return Boolean(await native.authenticateBiometric(reason));
+  } catch {
+    return false;
+  }
+}
 export function createConnection(
   options: Options & {
     onOutgoing?: (q: Transfer) => Promise<void>;
@@ -139,6 +153,8 @@ export function createConnection(
         status = peer?.status ?? "offline";
         options.onStatus(status);
         if (peer?.desktopName) options.onPeerName?.(peer.desktopName);
+        if (Array.isArray(peer?.approvedPaths))
+          options.onApprovedPaths?.(peer.approvedPaths);
         if (peer?.error) options.onError?.(peer.error);
         if (AppState.currentState !== "active") return;
         for (const q of [...(state.outgoing ?? [])].reverse()) {

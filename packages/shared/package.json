@@ -1,6 +1,6 @@
 {
-  "name": "@tunnel/shared",
-  "version": "0.1.0",
+  "name": "@quanta/shared",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -8,15 +8,20 @@
     "./theme": "./src/theme.ts",
     "./composer": "./src/composer.ts",
     "./devices": "./src/devices.ts",
-    "./singularity": "./src/singularity.ts",
-    "./singularity-auth": "./src/singularity-auth.ts"
+    "./quanta": "./src/quanta.ts",
+    "./routing": "./src/routing.ts",
+    "./sidebar-dnd": "./src/sidebar-dnd.ts",
+    "./markdown": "./src/markdown.ts",
+    "./list-editing": "./src/list-editing.ts",
+    "./search": "./src/search.ts",
+    "./relay": "./src/relay.ts",
+    "./backup": "./src/backup.ts"
   },
   "dependencies": {
     "@aurora/core": "file:../../vendor/aurora/core",
     "@noble/ciphers": "^2.0.0",
     "@noble/hashes": "^1.8.0",
     "@entanglement/core": "file:../../vendor/entanglement/entanglement-core-0.1.0.tgz",
-    "@entanglement/cloudflare": "file:../../vendor/entanglement/entanglement-cloudflare-0.1.0.tgz",
     "sql.js": "^1.15.2"
   },
   "devDependencies": {

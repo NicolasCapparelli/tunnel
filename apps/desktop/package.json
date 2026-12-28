@@ -1,6 +1,6 @@
 {
-  "name": "@tunnel/desktop",
-  "version": "0.1.0",
+  "name": "@quanta/desktop",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -19,7 +19,7 @@
     "@tauri-apps/plugin-clipboard-manager": "^2.3.0",
     "@tauri-apps/plugin-deep-link": "^2.4.0",
     "@tauri-apps/plugin-opener": "^2.5.0",
-    "@tunnel/shared": "0.1.0",
+    "@quanta/shared": "0.2.0",
     "lucide-react": "^0.577.0",
     "qrcode.react": "^4.2.0",
     "react": "19.2.3",

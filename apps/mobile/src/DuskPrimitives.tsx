@@ -33,7 +33,7 @@ import { ChevronLeft, ChevronRight, Copy, Send, X } from "lucide-react-native";
 import * as Clipboard from "expo-clipboard";
 import * as FS from "expo-file-system/legacy";
 import { useAuroraTokens, nativeColor } from "@aurora/react-native";
-import type { Attachment } from "@tunnel/shared";
+import type { Attachment } from "@quanta/shared";
 
 // Observe touches without taking the responder from selectable text or vertical scrolling.
 // A right swipe drags the card over an accent "Tunnel" layer so the send is visible.

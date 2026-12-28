@@ -6,7 +6,7 @@ import {
   themes,
   themeSelection,
   restoreTheme,
-} from "@tunnel/shared/theme";
+} from "@quanta/shared/theme";
 import App from "./App";
 import "./style.css";
 let saved: unknown;

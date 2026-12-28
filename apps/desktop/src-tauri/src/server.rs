@@ -39,6 +39,13 @@ pub struct Transfer {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ApprovedPath {
+    pub alias: String,
+    pub path: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Disk {
     server_id: String,
     device_name: String,
@@ -49,6 +56,8 @@ struct Disk {
     seen: VecDeque<String>,
     auto_copy: bool,
     notifications: bool,
+    #[serde(default)]
+    approved_paths: Vec<ApprovedPath>,
 }
 pub struct Runtime {
     disk: Disk,
@@ -58,6 +67,15 @@ pub struct Runtime {
     pending: HashMap<String, oneshot::Sender<()>>,
     generation: u64,
     pub error: Option<String>,
+}
+impl Runtime {
+    pub fn approved_path_for(&self, alias: &str) -> Option<String> {
+        self.disk
+            .approved_paths
+            .iter()
+            .find(|p| p.alias.eq_ignore_ascii_case(alias))
+            .map(|p| p.path.clone())
+    }
 }
 #[derive(Clone)]
 pub struct TunnelState {
@@ -87,6 +105,7 @@ impl TunnelState {
                 seen: VecDeque::new(),
                 auto_copy: true,
                 notifications: true,
+                approved_paths: vec![],
             }
         };
         for item in &mut disk.history {
@@ -164,6 +183,7 @@ pub struct Snapshot {
     auto_copy: bool,
     notifications: bool,
     startup: bool,
+    approved_paths: Vec<ApprovedPath>,
     error: Option<String>,
 }
 fn addresses() -> Vec<String> {
@@ -199,6 +219,7 @@ pub async fn snapshot(
         auto_copy: s.disk.auto_copy,
         notifications: s.disk.notifications,
         startup: app.autolaunch().is_enabled().map_err(|e| e.to_string())?,
+        approved_paths: s.disk.approved_paths.clone(),
         error: s.error.clone(),
     })
 }
@@ -251,6 +272,7 @@ pub async fn send_text(
         text,
         created_at: now(),
         attachments: attachments.unwrap_or_default(),
+        save_path_alias: None,
     };
     if !protocol::valid_quanta(&q) {
         return Err("Add text or files, up to 64 KB text and 250 MB attachments.".into());
@@ -372,9 +394,9 @@ fn notification(app: &tauri::AppHandle, peer: &str, copied: bool) {
     let handle = app.clone();
     let title = format!("Quanta from {peer}");
     let body = if copied {
-        "Received and copied. Click to open Tunnel."
+        "Received and copied. Click to open Quanta."
     } else {
-        "Quanta received. Click to open Tunnel."
+        "Quanta received. Click to open Quanta."
     };
     let _ = app.run_on_main_thread(move || {
         #[cfg(windows)]
@@ -457,19 +479,59 @@ async fn receive(
     }
     let auto_copy = s.disk.auto_copy;
     let notices = s.disk.notifications;
+    let data_dir = s.path.parent().unwrap().to_path_buf();
+    let approved_target = q.save_path_alias.as_deref().map(|alias| {
+        s.disk
+            .approved_paths
+            .iter()
+            .find(|entry| entry.alias.eq_ignore_ascii_case(alias))
+            .map(|entry| PathBuf::from(&entry.path))
+    });
     drop(s);
+
+    // If routed via >device/alias, save attachments into the approved directory only.
+    if let Some(lookup) = approved_target {
+        match lookup {
+            Some(folder) => {
+                if !q.attachments.is_empty() {
+                    let files: Vec<(PathBuf, String)> = q
+                        .attachments
+                        .iter()
+                        .enumerate()
+                        .map(|(index, a)| {
+                            (
+                                data_dir.join(format!("attachments/{}/{index}", q.id)),
+                                a.name.clone(),
+                            )
+                        })
+                        .collect();
+                    let export_result = tokio::task::spawn_blocking(move || {
+                        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+                        export_photos(&folder, &files)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|inner| inner);
+                    if let Err(e) = export_result {
+                        state.inner.lock().await.error =
+                            Some(format!("Received; approved path save failed: {e}"));
+                    }
+                }
+            }
+            None => {
+                state.inner.lock().await.error =
+                    Some("Received; unapproved save path alias was ignored.".into());
+            }
+        }
+    }
+
     let copied = if auto_copy
         && q.attachments.len() == 1
         && q.attachments[0].mime_type.starts_with("image/")
     {
-        let path = {
-            let s = state.inner.lock().await;
-            s.path
-                .parent()
-                .unwrap()
-                .join(format!("attachments/{}/0", q.id))
-        };
-        match copy_file(app, &path, &q.attachments[0].mime_type) {
+        let path = data_dir.join(format!("attachments/{}/0", q.id));
+        let mime = q.attachments[0].mime_type.clone();
+        match copy_file_on_main(app, path, mime).await {
             Ok(()) => true,
             Err(e) => {
                 state.inner.lock().await.error =
@@ -478,7 +540,14 @@ async fn receive(
             }
         }
     } else if auto_copy && !q.text.trim().is_empty() {
-        app.clipboard().write_text(q.text).is_ok()
+        match copy_text_reliable(app, q.text.clone()).await {
+            Ok(()) => true,
+            Err(e) => {
+                state.inner.lock().await.error =
+                    Some(format!("Received; clipboard failed: {e}"));
+                false
+            }
+        }
     } else {
         false
     };
@@ -578,6 +647,12 @@ async fn connection(
             Wire::Welcome {
                 server_id: s.disk.server_id.clone(),
                 desktop_name: s.disk.device_name.clone(),
+                approved_paths: s
+                    .disk
+                    .approved_paths
+                    .iter()
+                    .map(|p| p.alias.clone())
+                    .collect(),
             },
         )
     };
@@ -649,6 +724,134 @@ pub async fn rename_device(
     }
     let _ = app.emit("tunnel-changed", ());
     Ok(())
+}
+
+#[tauri::command]
+pub async fn pick_approved_folder() -> Result<Option<String>, String> {
+    let Some(folder) = rfd::AsyncFileDialog::new()
+        .set_title("Choose an approved save folder")
+        .pick_folder()
+        .await
+    else {
+        return Ok(None);
+    };
+    Ok(Some(folder.path().to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+pub async fn set_approved_paths(
+    paths: Vec<ApprovedPath>,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, TunnelState>,
+) -> Result<(), String> {
+    if paths.len() > 32 {
+        return Err("Configure up to 32 approved paths.".into());
+    }
+    let mut normalized = Vec::with_capacity(paths.len());
+    let mut seen = std::collections::HashSet::new();
+    for entry in paths {
+        let alias = entry.alias.trim().to_string();
+        let folder = entry.path.trim().to_string();
+        if !protocol::valid_save_path_alias(&alias) {
+            return Err(format!("Invalid alias '{alias}'. Use letters, numbers, '.', '_' or '-'."));
+        }
+        if folder.is_empty() {
+            return Err(format!("Choose a folder for '{alias}'."));
+        }
+        if !seen.insert(alias.to_ascii_lowercase()) {
+            return Err(format!("Duplicate path alias '{alias}'."));
+        }
+        normalized.push(ApprovedPath { alias, path: folder });
+    }
+    let aliases: Vec<String> = normalized.iter().map(|p| p.alias.clone()).collect();
+    let mut s = state.inner.lock().await;
+    let previous = s.disk.approved_paths.clone();
+    s.disk.approved_paths = normalized;
+    if let Err(error) = s.save() {
+        s.disk.approved_paths = previous;
+        return Err(error);
+    }
+    let sender = s.sender.clone();
+    drop(s);
+    if let Some(sender) = sender {
+        let _ = sender.try_send(Wire::Paths { paths: aliases });
+    }
+    let _ = app.emit("tunnel-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn read_draft_bytes(
+    uri: String,
+    state: tauri::State<'_, TunnelState>,
+) -> Result<Vec<u8>, String> {
+    let path = {
+        let s = state.inner.lock().await;
+        owned_path(s.path.parent().unwrap(), &uri)?
+    };
+    tokio::task::spawn_blocking(move || std::fs::read(&path).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_quanta_blob_file(name: String, bytes: Vec<u8>) -> Result<(), String> {
+    let clean = name
+        .chars()
+        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .collect::<String>();
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_file_name(if clean.trim().is_empty() { "attachment" } else { clean.trim() })
+        .save_file()
+        .await
+    else {
+        return Ok(());
+    };
+    let target = file.path().to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::write(target, bytes).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn write_quanta_cache_blob(
+    app: tauri::AppHandle,
+    blob_id: String,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    if !protocol::valid_save_path_alias(&blob_id) {
+        return Err("Invalid blob id.".into());
+    }
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("quanta-blobs");
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(blob_id), bytes).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn read_quanta_cache_blob(
+    app: tauri::AppHandle,
+    blob_id: String,
+) -> Result<Option<Vec<u8>>, String> {
+    if !protocol::valid_save_path_alias(&blob_id) {
+        return Err("Invalid blob id.".into());
+    }
+    let target = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("quanta-blobs")
+        .join(blob_id);
+    tokio::task::spawn_blocking(move || match std::fs::read(&target) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn store_files(path: &std::path::Path, q: &Quanta) -> Result<Quanta, String> {
@@ -1009,6 +1212,72 @@ fn encode_preview(img: &image::DynamicImage, quality: u8) -> Result<String, Stri
         STANDARD.encode(bytes.into_inner())
     ))
 }
+#[cfg(target_os = "macos")]
+fn write_macos_pbcopy(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("pbcopy spawn failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("pbcopy write failed: {e}"))?;
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("pbcopy wait failed: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("pbcopy exited with {status}"))
+    }
+}
+
+async fn copy_text_reliable(app: &tauri::AppHandle, text: String) -> Result<(), String> {
+    // On macOS, NSPasteboard from Tokio worker threads can silently fail when unfocused;
+    // run on the main thread and guarantee delivery via pbcopy.
+    #[cfg(target_os = "macos")]
+    {
+        let text_pb = text.clone();
+        let pb_res = tokio::task::spawn_blocking(move || write_macos_pbcopy(&text_pb))
+            .await
+            .map_err(|e| e.to_string())?;
+        if pb_res.is_ok() {
+            return Ok(());
+        }
+    }
+    let handle = app.clone();
+    let (tx, rx) = oneshot::channel();
+    app.run_on_main_thread(move || {
+        let res = handle
+            .clipboard()
+            .write_text(text)
+            .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    })
+    .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())?
+}
+
+async fn copy_file_on_main(
+    app: &tauri::AppHandle,
+    path: PathBuf,
+    mime: String,
+) -> Result<(), String> {
+    let handle = app.clone();
+    let (tx, rx) = oneshot::channel();
+    app.run_on_main_thread(move || {
+        let res = copy_file(&handle, &path, &mime);
+        let _ = tx.send(res);
+    })
+    .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())?
+}
+
 fn copy_file(app: &tauri::AppHandle, path: &std::path::Path, mime: &str) -> Result<(), String> {
     if mime.starts_with("image/") {
         let img = read_image(path)?.to_rgba8();

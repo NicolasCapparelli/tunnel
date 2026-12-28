@@ -8,7 +8,7 @@ import {
   AccessibilityInfo,
 } from "react-native";
 import { ArrowUp, ArrowRight } from "lucide-react-native";
-import { shouldLaunchQuanta } from "@tunnel/shared/composer";
+import { shouldLaunchQuanta } from "@quanta/shared/composer";
 import * as Haptics from "expo-haptics";
 export default function SendRail({
   ready,
